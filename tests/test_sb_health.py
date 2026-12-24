@@ -616,7 +616,7 @@ class SaveSelfHealTests(unittest.TestCase):
 class RecallVectorsTests(unittest.TestCase):
     """회수 서버가 벡터 없이 답하고 있으면 경고한다(2026-12-06~24 에 18일간 아무 경고가 없었다)."""
 
-    def check(self, health, states=(), started_ago=3600):
+    def check(self, health, states=(), started_ago=3600, native=False):
         import io
         now = time.time()
         with tempfile.TemporaryDirectory() as tmp:
@@ -627,7 +627,7 @@ class RecallVectorsTests(unittest.TestCase):
             rows = [{'ts': old, 'gate': {'vectors': 'off'}}] * 9 + [{'ts': stamp, 'gate': {'vectors': s}} for s in states]
             (logs / 'recall.jsonl').write_text('\n'.join(json.dumps(r) for r in rows), encoding='utf-8')
             body = json.dumps(dict({'started': now - started_ago}, **health)).encode()
-            with patch.dict(os.environ, {'SB_HOME': tmp}), \
+            with patch.dict(os.environ, {'SB_HOME': tmp}), patch.object(sb_health, 'native_vectors', return_value=native), \
                     patch.object(sb_health.urllib.request, 'urlopen', return_value=contextlib.closing(io.BytesIO(body))):
                 return sb_health.check_recall_vectors()
 
@@ -650,6 +650,12 @@ class RecallVectorsTests(unittest.TestCase):
     def test_refresh_error_with_fresh_vectors_waits(self):
         self.assertTrue(self.check({'vectors': True, 'vectors_error': 'locked', 'vectors_age_s': 60})['ok'])
         self.assertFalse(self.check({'vectors': True, 'vectors_error': 'locked', 'vectors_age_s': 5 * 86400})['ok'])
+
+    def test_server_left_on_old_store_warns(self):
+        r = self.check({'vectors': True, 'vectors_error': None}, ['on'], native=True)
+        self.assertFalse(r['ok'])
+        self.assertIn('옛 벡터 저장소', r['msg'])
+        self.assertTrue(self.check({'vectors': True, 'vectors_error': None, 'vectors_source': 'claude-mem'}, native=True)['ok'])
 
 
 if __name__ == '__main__':

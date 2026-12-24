@@ -51,11 +51,15 @@ def active(db_path=None) -> bool:
     path = Path(db_path or _db())
     if not path.is_file():
         return False
-    try:
-        with closing(_ro(path)) as db:
-            return current_model(db) is not None
-    except sqlite3.Error:
-        return False
+    for wait in (0.5, 1, None):   # 잠깐 못 읽은 것을 '내장 벡터 없음'으로 보면 서버가 재시작 전까지 옛 Chroma 를 쓴다
+        try:
+            with closing(_ro(path)) as db:
+                return current_model(db) is not None
+        except sqlite3.Error as exc:
+            if wait is None:
+                sys.stderr.write('sb_native_vectors: cannot read {}: {}\n'.format(path.name, exc))
+                return False
+            time.sleep(wait)
 
 
 def missing(db: sqlite3.Connection) -> Tuple[int, int]:
@@ -139,7 +143,8 @@ class NativeVectors:
                 stamp = db.execute("SELECT model, count(*), max(created_at_epoch), max(doc_id) FROM search_vectors "
                                    "WHERE doc_kind='observation' AND model=?", (model,)).fetchone()
                 if stamp == self.stamp and self.data:
-                    self.error = None   # 다시 읽혔다 — 지나간 오류(DB 잠김 등)를 남겨 두지 않는다
+                    # 다시 읽혔다 — 지나간 오류(DB 잠김 등)를 지우고, 새 기록이 없어도 '방금 확인함'으로 친다
+                    self.error, self.opened = None, time.time()
                     return
                 rows = db.execute("SELECT v.doc_id, v.scale, v.vector, o.project FROM search_vectors v JOIN observations o "
                                   "ON o.id=v.doc_id WHERE v.doc_kind='observation' AND v.model=?", (model,)).fetchall()

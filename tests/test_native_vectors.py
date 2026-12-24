@@ -54,6 +54,28 @@ class NativeVectorTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {'SB_CHROMA_PATH': self.tmp.name}):
             self.assertFalse(nv.active())
 
+    def test_brief_read_failure_does_not_select_old_store(self):
+        self.add_vectors([(1, 0, (100, 0))])
+        real, calls = nv._ro, []
+
+        def flaky(path):
+            calls.append(1)
+            if len(calls) == 1:
+                raise sqlite3.OperationalError('database is locked')
+            return real(path)
+        with mock.patch.object(nv, '_ro', flaky), mock.patch.object(nv.time, 'sleep'):
+            self.assertTrue(nv.active())
+
+    @unittest.skipIf(np is None, 'numpy 없음')
+    def test_recheck_without_new_records_counts_as_fresh(self):
+        self.add_vectors([(1, 0, (100, 0))])
+        with mock.patch.object(nv, 'Embedder', lambda model: None):
+            v = nv.NativeVectors(background=False)
+            v.refresh()
+            v.opened = 1.0
+            v.refresh()
+        self.assertGreater(v.opened, 1.0)
+
     def test_missing_counts_current_model_only(self):
         self.add_vectors([(1, 0, (100, 0))], model='old')
         self.add_vectors([(2, 0, (100, 0)), (2, 1, (0, 100))])

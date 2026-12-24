@@ -633,6 +633,10 @@ def check_recall_vectors() -> Dict[str, Any]:
         why = err or '최근 회수 {}건 연속 벡터 없이 답함'.format(VECTOR_OFF_RUN)
     elif err and age > VECTOR_STALE_DAYS * 86400:
         why = '{}일째 갱신 실패: {}'.format(int(age // 86400), err)
+    elif h.get('vectors') and h.get('vectors_source') != 'claude-mem' and native_vectors():
+        # 서버가 뜬 뒤 claude-mem 이 내장 벡터로 바뀌었거나, 뜰 때 DB 를 못 읽어 더는 갱신되지 않는 옛 저장소를 골랐다
+        return {'ok': False, 'source': h.get('vectors_source') or 'chroma', 'recent': {},
+                'msg': '회수 서버가 옛 벡터 저장소를 쓰는 중 — 서버를 다시 띄워야 함(sb_recalld.py stop 뒤 ensure)'}
     return {'ok': why is None, 'source': h.get('vectors_source') or 'chroma', 'recent': dict((s, states.count(s)) for s in set(states)),
             'msg': '회수 벡터 검색 꺼짐 — 키워드로만 찾는 중({})'.format(str(why)[:120]) if why else ''}
 
