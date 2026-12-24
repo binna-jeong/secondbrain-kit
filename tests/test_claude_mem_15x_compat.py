@@ -132,6 +132,11 @@ class Schema1722Tests(_SchemaReadPaths, unittest.TestCase):
 
 
 class ReadCheckedTests(unittest.TestCase):
+    def setUp(self):   # Chroma 를 쓰던 판의 동작을 본다 — 이 PC 의 실제 DB(17+ 내장 벡터)에 따라 갈리지 않게
+        env = mock.patch.dict(os.environ, {'SB_NATIVE_VECTORS': '0'})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_tested_range_not_widened(self):
         self.assertFalse(sb_claude_mem.in_tested('15.18.3'))
         self.assertTrue(sb_claude_mem.read_checked('15.18.3'))

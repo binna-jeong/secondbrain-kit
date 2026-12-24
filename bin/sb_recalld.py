@@ -400,6 +400,12 @@ class Vectors:
         return sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:n]
 
 
+def _vectors():
+    """claude-mem 17+ 면 그 DB 의 내장 벡터, 아니면 Chroma 스냅샷."""
+    import sb_native_vectors
+    return sb_native_vectors.NativeVectors() if sb_native_vectors.active() else Vectors()
+
+
 def _openvino_gpu():
     """openvino 패키지가 있고 그래픽 장치(인텔 내장 등)가 보이면 'GPU', 아니면 None."""
     try:
@@ -591,7 +597,7 @@ class Engine:
         self.last_sync = self.last_full = 0.0
         self.df, self.n_docs, self.df_max_id = Counter(), 1, 0
         self._startup_sync()
-        self.vectors = Vectors() if HYBRID else None
+        self.vectors = _vectors() if HYBRID else None
         self.reranker = Reranker() if HYBRID and os.environ.get('SB_RECALLD_RERANK', '1') == '1' else None
         self.intent, self.intent_mtime = None, 0.0
         self._load_intent()

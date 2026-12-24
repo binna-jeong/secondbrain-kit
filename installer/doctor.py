@@ -4,6 +4,7 @@
   python installer/install.py --doctor     (또는 python installer/doctor.py)
 ✅ 정상 / ⚠ 동작은 하나 권장과 다름 / ❌ 고쳐야 함. ❌ 가 하나라도 있으면 exit 1.
 """
+import contextlib
 import json
 import os
 import re
@@ -95,7 +96,21 @@ def embed_num_batch(model='bge-m3-ko'):
         return None
 
 
+def native_vectors():
+    """claude-mem 17+ 내장 벡터를 쓰는 PC 인가 — 그러면 Chroma·chroma-mcp·Ollama 점검은 해당 없음."""
+    try:
+        import sb_native_vectors
+        return sb_native_vectors.active()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def check_embedding():
+    if native_vectors():
+        import sb_native_vectors
+        with contextlib.closing(sb_native_vectors._ro(sb_native_vectors._db())) as con:
+            model, (n, _) = sb_native_vectors.current_model(con), sb_native_vectors.missing(con)
+        return rec('✅' if n <= 30 else '⚠', '벡터 임베딩', 'claude-mem 내장 / %s (미반영 %d건)' % (model.split(':')[0], n))
     db = sb_config.claude_mem_dir() / 'chroma' / 'chroma.sqlite3'
     if not db.exists():
         return rec('⚠', '벡터 컬렉션', '아직 없음(첫 관측 저장 때 생성)')
@@ -161,6 +176,8 @@ def check_claude_mem_version():
     lo, hi = sb_claude_mem.TESTED
     if sb_claude_mem.in_tested(v):
         rec('✅', 'claude-mem 버전', '%s (키트 검증 %s~%s, 권장 %s)' % (v, lo, hi, sb_claude_mem.RECOMMENDED))
+    elif sb_claude_mem.native_checked(v) and native_vectors():
+        return rec('✅', 'claude-mem 버전', '%s (내장 벡터)' % v)
     elif sb_claude_mem.read_checked(v):
         rec('⚠', 'claude-mem 버전', '%s — 키트 검증 범위(%s~%s) 밖. 이 판은 키트의 DB 읽기 경로만 확인됨'
                                   '(캡처·벡터 동기화는 미확인). 아래 chroma-mcp 기동 결과를 확인하세요' % (v, lo, hi))
@@ -182,6 +199,8 @@ def check_chroma_mcp():
     """워커와 같은 인자로 chroma-mcp 를 --help 까지 띄워 본다(워커 prewarm 과 같은 확인).
     2026-10-12 pydantic 2.14 로 시작 즉시 ImportError 가 났는데, 워커는 재시도 차단기 뒤로 실패를 삼켜
     벡터 동기화가 4시간 넘게 조용히 멈췄다 — 로그를 보지 않으면 알 수 없어 여기서 직접 띄운다."""
+    if native_vectors():
+        return rec('✅', 'chroma-mcp 기동', '해당 없음 — claude-mem 내장 벡터 사용')
     s = sb_config.claude_mem_settings() or {}
     if str(s.get('CLAUDE_MEM_CHROMA_ENABLED', 'true')).lower() == 'false':
         return rec('⚠', 'chroma-mcp 기동', 'CLAUDE_MEM_CHROMA_ENABLED=false — 벡터 동기화 꺼짐')

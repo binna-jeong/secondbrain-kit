@@ -12,7 +12,7 @@
   ollama      벡터 임베딩(bge-m3-ko) 서버 응답 — 꺼지면 벡터 저장·검색이 멈춘다
   nightly     야간 배치 결과·신선도 (nightly_status.json)
   automemory  메모리 파일 중 기록층에 아직 안 들어간 것
-  vector      벡터 색인에 빠진 관측 수 (SQLite 대비)
+  vector      벡터 색인에 빠진 관측 수 (SQLite 대비). claude-mem 17+ 는 내장 벡터(search_vectors)로 센다
   ko-index    한국어 형태소 색인 지연
   spool       claude-mem 훅 대기열 정체·만료(만료 = 세션 기록 유실)
   chroma-pending  워커가 Chroma 에 아직 못 넣은 대기분(chroma-sync-state.json pending 합계)
@@ -115,6 +115,8 @@ def check_claude_mem_version() -> Dict[str, Any]:
     v = sb_claude_mem.installed_version()
     if not v or sb_claude_mem.in_tested(v):
         return {'ok': True, 'version': v}
+    if sb_claude_mem.native_checked(v) and native_vectors():
+        return {'ok': True, 'version': v, 'vectors': 'claude-mem'}   # Chroma 를 안 쓰는 판 — 캡처·관찰기·벡터는 아래 실측 점검이 본다
     lo, hi = sb_claude_mem.TESTED
     scope = '(DB 읽기 경로만 확인됨) ' if sb_claude_mem.read_checked(v) else ''
     return {'ok': False, 'version': v, 'fix': None,
@@ -389,6 +391,23 @@ def check_automemory() -> Dict[str, Any]:
     pending = [Path(d['path']).name for d in r['details'] if d.get('action') == 'would_save']
     return {'ok': not pending, 'pending': len(pending), 'files': pending[:20],
             'msg': '메모리 동기화 대기 {}건'.format(len(pending)) if pending else '', 'fix': 'automemory' if pending else None}
+
+
+def native_vectors() -> bool:
+    """claude-mem 17+ 내장 벡터를 쓰는 PC 인가(그러면 Chroma·Ollama 상태는 벡터 저장과 무관하다)."""
+    try:
+        import sb_native_vectors
+        return sb_native_vectors.active()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def check_native_vector(db) -> Dict[str, Any]:
+    import sb_native_vectors
+    n, top = sb_native_vectors.missing(db)
+    ok = n <= VECTOR_WARN
+    return {'ok': ok, 'source': 'claude-mem', 'missing': n, 'max_vector_id': top,
+            'msg': '' if ok else '벡터 미반영 {}건(claude-mem 워커 색인 대기)'.format(n), 'fix': None if ok else 'worker'}
 
 
 def check_vector(max_obs_ids) -> Dict[str, Any]:
@@ -703,14 +722,16 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
                                      'fix': None if up else 'proxy'}
         if uses_ollama():
             o = ollama_up()
-            out['ollama'] = {'ok': o, 'msg': '' if o else 'Ollama 꺼짐(벡터 저장 중단)', 'fix': None if o else 'ollama'}
+            needed = not native_vectors()   # 내장 벡터를 쓰면 Ollama 가 꺼져도 저장·검색은 멈추지 않는다
+            bad = needed and not o
+            out['ollama'] = {'ok': not bad, 'up': o, 'msg': 'Ollama 꺼짐(벡터 저장 중단)' if bad else '', 'fix': 'ollama' if bad else None}
     out['claude-mem-version'] = check_claude_mem_version()
     out['nightly'] = check_nightly()
     out['automemory'] = check_automemory()
     try:
         with closing(_ro(sb_config.claude_mem_db())) as db:
             ids = [r[0] for r in db.execute('SELECT id FROM observations')]
-            out['vector'] = check_vector(ids)
+            out['vector'] = check_native_vector(db) if native_vectors() else check_vector(ids)
             out['ko-index'] = check_ko(_max_obs(db))
             out['decisions'] = check_decisions(db)
             out['capture'] = check_capture(db)
@@ -721,9 +742,10 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
         out['db'] = {'ok': False, 'msg': 'claude-mem DB 읽기 실패: {}'.format(e)[:120]}
     out['observer'] = check_observer()
     out['spool'] = check_spool(prev)
-    out['chroma-pending'] = check_chroma_pending()
-    out['chroma-log'] = check_chroma_log()
-    out['chroma-owner'] = check_chroma_owner()
+    if not native_vectors():
+        out['chroma-pending'] = check_chroma_pending()
+        out['chroma-log'] = check_chroma_log()
+        out['chroma-owner'] = check_chroma_owner()
     if services:
         out['reranker'] = check_reranker()
     out['usage'] = recall_usage()

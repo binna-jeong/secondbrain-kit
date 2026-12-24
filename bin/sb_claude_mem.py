@@ -41,6 +41,9 @@ TESTED = ('13.24.23', '13.34.2')
 #   17.2.2 (2026-12-05): 윈도우 실가동 PC 의 DB 스키마(tests/fixtures/claude-mem/schema-17.2.2.sql)로 같은 읽기 경로 시험을 통과.
 #   키트가 읽는 표·열은 17.0.2 와 같다. 워커 인자에는 --exclude-newer 가 더해졌다(위 표).
 READ_CHECKED = ('15.18.3', '17.0.2', '17.2.2')
+# 내장 벡터(search_vectors)를 쓰는 주 판. 17.20.1 윈도우 실가동 PC 에서 캡처·관찰기·벡터 저장·키트 검색을 함께 확인(2026-12-24).
+# claude-mem 은 하루에도 여러 번 자동 업데이트되므로 주 판까지만 보고, 18 부터는 다시 경고한다.
+NATIVE_CHECKED_MAJOR = (17,)
 PYDANTIC_PIN = 'pydantic<2.14'
 # 파싱 실패 시 기본값 = 권장판의 워커 인자
 FALLBACK_WITH = ['onnxruntime>=1.20', 'protobuf<7', 'chromadb==1.5.9']
@@ -62,6 +65,11 @@ def vkey(v: str) -> Tuple[int, ...]:
 def in_tested(v: Optional[str]) -> bool:
     k = vkey(v or '')
     return bool(k) and vkey(TESTED[0])[:-1] <= k[:-1] <= vkey(TESTED[1])[:-1]
+
+
+def native_checked(v: Optional[str]) -> bool:
+    k = vkey(v or '')
+    return bool(k) and k[0] in NATIVE_CHECKED_MAJOR
 
 
 def read_checked(v: Optional[str]) -> bool:

@@ -302,6 +302,16 @@ def vector_search(query: str, scope: Scope, limit: int, chroma_path: str = None)
     projects = _projects(scope)
     if limit <= 0 or not query.strip():
         return [], {'ok': True, 'error': None, 'chunks': 0}
+    if chroma_path is None:   # claude-mem 17+ 는 벡터를 자기 DB 에 둔다 — 옛 Chroma 는 그때부터 갱신되지 않는다
+        import sb_native_vectors
+        if sb_native_vectors.active():
+            native = sb_native_vectors.NativeVectors(background=False)
+            native.refresh()
+            found = native.search(query, limit, projects=projects)
+            if found is None:
+                return [], {'ok': False, 'error': native.error or '내장 벡터를 읽지 못함', 'chunks': 0, 'snapshot': None}
+            return [Hit(obs_id, score, 'vector') for obs_id, score in found], {
+                'ok': True, 'error': None, 'chunks': len(found), 'snapshot': None}
     path = _path(chroma_path, 'SB_CHROMA_PATH', str(sb_config.claude_mem_dir() / 'chroma'))
     where = None if not projects else ({'project': projects[0]} if len(projects) == 1
                                       else {'project': {'$in': projects}})

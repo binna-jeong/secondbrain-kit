@@ -257,6 +257,11 @@ class EmbedModelTest(unittest.TestCase):
 
 
 class ChromaPinTest(unittest.TestCase):
+    def setUp(self):   # Chroma 를 쓰던 판의 동작을 본다 — 이 PC 의 실제 DB(17+ 내장 벡터)에 따라 갈리지 않게
+        env = mock.patch.dict(os.environ, {'SB_NATIVE_VECTORS': '0'})
+        env.start()
+        self.addCleanup(env.stop)
+
     def _with_fixture(self, version):
         """플러그인 캐시를 tests/fixtures/claude-mem/<version>.cjs 조각으로 흉내 낸다."""
         tmp = Path(tempfile.mkdtemp())
