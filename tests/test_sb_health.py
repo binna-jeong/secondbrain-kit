@@ -377,6 +377,7 @@ class VectorBackfillTests(unittest.TestCase):
         patch.object(sb_health, 'ensure_worker', return_value=True).start()
         patch.object(sb_health, 'worker_up', return_value=True).start()
         patch.object(sb_health, 'uses_ollama', return_value=False).start()
+        patch.dict(os.environ, {'SB_NATIVE_VECTORS': '0'}).start()   # Chroma+Ollama 를 쓰는 PC 의 동작을 본다 — 이 PC 의 실제 DB 에 따라 갈리지 않게
         self.state = self.home / 'logs' / 'worker-restart.json'
 
     @staticmethod

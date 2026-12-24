@@ -684,6 +684,11 @@ def uses_ollama() -> bool:
         return False
 
 
+def needs_ollama() -> bool:
+    """지금 벡터 저장·검색에 Ollama 가 필요한가. claude-mem 17+ 내장 벡터를 쓰면 필요 없다 — 야간 배치가 매일 다시 띄우지 않게 한다."""
+    return uses_ollama() and not native_vectors()
+
+
 CHROMA_OWNER_GRACE_SEC = int(os.environ.get('SB_HEALTH_CHROMA_OWNER_GRACE', '300'))
 
 
@@ -772,11 +777,9 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
             up = proxy_up(px)
             out['observer-proxy'] = {'ok': up, 'url': px, 'msg': '' if up else '관찰기 프록시(teamclaude) 꺼짐 — 새 기록 생성 중단',
                                      'fix': None if up else 'proxy'}
-        if uses_ollama():
+        if needs_ollama():
             o = ollama_up()
-            needed = not native_vectors()   # 내장 벡터를 쓰면 Ollama 가 꺼져도 저장·검색은 멈추지 않는다
-            bad = needed and not o
-            out['ollama'] = {'ok': not bad, 'up': o, 'msg': 'Ollama 꺼짐(벡터 저장 중단)' if bad else '', 'fix': 'ollama' if bad else None}
+            out['ollama'] = {'ok': o, 'msg': '' if o else 'Ollama 꺼짐(벡터 저장 중단)', 'fix': None if o else 'ollama'}
     out['claude-mem-version'] = check_claude_mem_version()
     out['nightly'] = check_nightly()
     out['automemory'] = check_automemory()
@@ -846,7 +849,7 @@ def fix(result: Dict[str, Any]) -> List[str]:
     # 임베딩 서버가 아직 꺼져 있으면 재시작해도 같은 실패라 하루 1회 기회를 쓰지 않는다.
     vector = result.get('vector') or {}
     if vector.get('ok') is False and vector.get('missing') and worker_was_up \
-            and (not uses_ollama() or ollama_up()):
+            and (not needs_ollama() or ollama_up()):
         done.append('vector-backfill:' + restart_for_backfill())
     if 'recalld' in wants:
         try:
@@ -925,7 +928,7 @@ def main(argv=None) -> int:
     if a.action == 'ensure':
         px = observer_proxy()
         p = ensure_proxy(px) if px else None
-        w, o = ensure_worker(), (ensure_ollama() if uses_ollama() else None)
+        w, o = ensure_worker(), (ensure_ollama() if needs_ollama() else None)
         print(json.dumps({'worker': w, 'ollama': o, 'observer_proxy': p}))
         return 0
     if a.startup:

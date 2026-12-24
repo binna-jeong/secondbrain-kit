@@ -99,6 +99,104 @@ class NativeVectorTest(unittest.TestCase):
             v.refresh()
         self.assertIsNone(v.error)
 
+    @unittest.skipIf(np is None, 'numpy 없음')
+    def test_embed_is_reused_by_search(self):
+        self.add_vectors([(1, 0, (100, 0)), (2, 0, (0, 100))])
+        calls = []
+
+        def embedder(q):
+            calls.append(q)
+            return np.array([1.0, 0.0], dtype=np.float32)
+        with mock.patch.object(nv, 'Embedder', lambda model: embedder):
+            v = nv.NativeVectors(background=False)
+            self.assertIsNone(v.embed('q'))   # 적재 전
+            v.refresh()
+        emb = v.embed('q')
+        self.assertEqual([i for i, _ in v.search('q', 1, emb)], [1])
+        self.assertEqual(len(calls), 1)
+
+    @unittest.skipIf(np is None, 'numpy 없음')
+    def test_shared_search_borrows_or_loads_once(self):
+        import io
+        import json
+        import urllib.request
+        self.add_vectors([(1, 0, (100, 0)), (2, 0, (0, 100))])
+        made = []
+
+        def factory(model):
+            made.append(model)
+            return lambda q: np.array([1.0, 0.0], dtype=np.float32)
+        nv._LOCAL.clear()
+        self.addCleanup(nv._LOCAL.clear)
+
+        import sb_recalld
+        with mock.patch.object(nv, 'Embedder', factory):
+            with mock.patch.object(sb_recalld, 'borrow', return_value=None):
+                self.assertEqual(nv.search_shared('q', 1)[0][0][0], 1)
+                nv.search_shared('q', 2)
+            with mock.patch.object(urllib.request, 'urlopen', lambda *a, **k: io.BytesIO(json.dumps({'items': [[9, 0.5]]}).encode())):
+                self.assertEqual(nv.search_shared('q', 1)[0], [(9, 0.5)])
+        self.assertEqual(len(made), 1)
+
+    @unittest.skipIf(np is None, 'numpy 없음')
+    def test_intent_trains_from_native_prompt_vectors(self):
+        import json
+        import sb_intent
+        self.add_vectors([(1, 0, (100, 0))])
+        with closing(sqlite3.connect(self.db)) as c:
+            c.execute('ALTER TABLE observations ADD COLUMN title TEXT')
+            c.execute('CREATE TABLE user_prompts (id INTEGER PRIMARY KEY, prompt_text TEXT)')
+            for i in range(1, 231):
+                c.execute('INSERT INTO user_prompts VALUES (?,?)', (i, '업무 질문 %d' % i))
+                c.execute("INSERT INTO search_vectors VALUES ('prompt',?,0,?,2,0.01,?,'',1)", (i, MODEL, bytes([100, i % 9])))
+            c.commit()
+        out = Path(self.tmp.name) / 'clf.json'
+        with mock.patch.object(nv, 'Embedder', lambda model: (lambda q: np.array([0.0, 1.0], dtype=np.float32))):
+            r = sb_intent.run_train(exclude=['업무 질문 1'], out=str(out))
+        self.assertEqual((r['status'], r['n_pos']), ('ok', 229))
+        m = json.loads(out.read_text(encoding='utf-8'))
+        self.assertEqual((m['dim'], m['embedder']), (2, MODEL))
+        self.assertGreater(sb_intent.score(m, [1.0, 0.0]), m['threshold'])
+        self.assertLess(sb_intent.score(m, [0.0, 1.0]), m['threshold'])
+
+
+class OllamaNotNeededTest(unittest.TestCase):
+    def test_ensure_does_not_start_ollama_with_native_vectors(self):
+        for native, calls in ((True, 0), (False, 1)):
+            with mock.patch.object(sb_health, 'uses_ollama', return_value=True), \
+                    mock.patch.object(sb_health, 'native_vectors', return_value=native), \
+                    mock.patch.object(sb_health, 'observer_proxy', return_value=None), \
+                    mock.patch.object(sb_health, 'ensure_worker', return_value=True), \
+                    mock.patch.object(sb_health, 'ensure_ollama', return_value=True) as ollama, \
+                    mock.patch('builtins.print'):
+                sb_health.main(['ensure'])
+            self.assertEqual(ollama.call_count, calls)
+
+
+class KeywordSearchTest(unittest.TestCase):
+    """본문을 나중에 읽는 키워드 검색이 예전 한 줄 질의와 같은 결과를 낸다."""
+
+    OLD = 'SELECT obs_id, bm25(ko_fts), project, body FROM ko_fts WHERE ko_fts MATCH ?{} ORDER BY bm25(ko_fts), obs_id LIMIT ?'
+
+    def test_same_rows_as_single_query(self):
+        import random
+        import sb_recalld
+        rng = random.Random(3)
+        with closing(sqlite3.connect(':memory:')) as c:
+            c.execute('CREATE TABLE ko_docs (obs_id INTEGER PRIMARY KEY, project TEXT)')
+            c.execute('CREATE VIRTUAL TABLE ko_fts USING fts5(obs_id UNINDEXED, project UNINDEXED, body)')
+            for i in range(1, 400):
+                p = rng.choice(['a', 'A', 'b'])
+                c.execute('INSERT INTO ko_docs VALUES (?,?)', (i, p))
+                c.execute('INSERT INTO ko_fts(rowid,obs_id,project,body) VALUES (?,?,?,?)',
+                          (i, i, p, ' '.join(rng.choice('가 나 다 라 마'.split()) for _ in range(rng.randint(1, 6)))))
+            for match in ('"가"', '"가" OR "나"', '"없음"'):
+                for tags in (['a', 'A'], None):
+                    want = c.execute(self.OLD.format(' AND project IN (?,?)'), (match, *tags, 30)).fetchall() if tags else []
+                    seen = {r[0] for r in want}
+                    want += [r for r in c.execute(self.OLD.format(''), (match, 30)) if r[0] not in seen]
+                    self.assertEqual(sb_recalld.Engine._search(c, match, tags, 30), want)
+
 
 class StagingDirTest(unittest.TestCase):
     """스냅샷 자리로 옮겨질 폴더는 부모 권한을 물려받아야 한다 — 관리자 권한으로 만든 칸을 일반 권한 서버가 못 열던 원인."""

@@ -96,8 +96,26 @@ class Embedder:
         return v / np.linalg.norm(v)
 
 
+_LOCAL: Dict[str, 'NativeVectors'] = {}
+
+
+def search_shared(query: str, n: int, projects: Optional[List[str]] = None):
+    """(결과 또는 None, 오류). 떠 있는 회수 서버의 벡터를 빌려 쓰고, 없으면 이 프로세스에서 한 번만 적재한다."""
+    import sb_recalld
+    found = sb_recalld.borrow('/vectors', query, n, projects)
+    if found is not None:
+        return found, None
+    key = str(_db())
+    local = _LOCAL.get(key)
+    if local is None:
+        local = _LOCAL[key] = NativeVectors(background=False)
+        local.refresh()
+    return local.search(query, n, projects=projects), local.error
+
+
 class NativeVectors:
     """관측 벡터를 메모리에 올려 두고 전수 비교한다(3만 조각에 수 ms). sb_recalld.Vectors 와 같은 모양(search·embed·health)."""
+    source = 'claude-mem'
 
     def __init__(self, db_path=None, background: bool = True):
         self.path = Path(db_path or _db())
@@ -144,8 +162,16 @@ class NativeVectors:
             threading.Thread(target=self.refresh, daemon=True).start()
 
     def embed(self, query):
-        """의도 판정기(sb_intent)는 옛 bge 임베딩으로 학습돼 이 모델과 맞지 않는다 — 판정에는 주지 않는다."""
-        return None
+        """질의 임베딩 하나 — 의도 판정(sb_intent)과 검색이 같이 쓴다. 적재 전·실패면 None."""
+        with self.lock:
+            embedder = self.embedder if self.data else None
+        if embedder is None or not query.strip():
+            return None
+        try:
+            return embedder(query)
+        except Exception as exc:  # noqa: BLE001
+            self.error = '{}: {}'.format(type(exc).__name__, exc)[:300]
+            return None
 
     def search(self, query: str, n: int, emb=None, projects: Optional[List[str]] = None) -> Optional[List[Tuple[int, float]]]:
         self.maybe_refresh()
@@ -156,7 +182,7 @@ class NativeVectors:
         try:
             import numpy as np
             ids, mat, proj = data
-            scores = mat @ embedder(query)
+            scores = mat @ (embedder(query) if emb is None else emb)
             if projects:
                 scores = np.where(np.isin(proj, projects), scores, -np.inf)
             best: Dict[int, float] = {}

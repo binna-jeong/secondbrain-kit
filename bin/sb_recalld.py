@@ -81,6 +81,23 @@ def db_path():
     return str(Path(os.environ.get('SB_CLAUDE_MEM_DB') or sb_config.claude_mem_db()).resolve())
 
 
+def index_path():
+    return str(Path(os.environ.get('SB_KO_INDEX') or sb_config.sb_path('index', 'ko_fts.sqlite')).expanduser().resolve())
+
+
+def borrow(path, query, limit, projects=None, timeout=5):
+    """떠 있는 서버의 /vectors·/keywords 결과 [(obs_id, 점수)]. 같은 DB·색인을 보는 서버만 답한다. 못 쓰면 None.
+    한 번짜리 명령(sb search)이 형태소 분석기(4초)와 임베딩 모델·벡터(9초)를 매번 새로 읽지 않게 한다(2026-12-25)."""
+    args = [('q', query), ('limit', str(limit)), ('db', db_path()), ('index', index_path())]
+    args += [('project', p) for p in projects or []]
+    try:
+        with urllib.request.urlopen(base_url() + path + '?' + urllib.parse.urlencode(args), timeout=timeout) as r:
+            items = json.loads(r.read().decode('utf-8'))['items']
+        return None if items is None else [(int(i), float(s)) for i, s in items]
+    except Exception:  # noqa: BLE001 — 서버 없음·옛 판·적재 중·다른 DB: 부른 쪽이 직접 읽는다
+        return None
+
+
 def ensure_running(port=None):
     """떠 있으면 True. 아니면 분리된 백그라운드 프로세스로 띄우고 False(이번 호출은 기다리지 않는다).
     DB·색인 경로를 환경변수로 바꾼 환경(테스트·임시 실행)에서는 자동으로 띄우지 않는다 —
@@ -613,6 +630,7 @@ class Engine:
         import sb_fts_ko
         self.ko = sb_fts_ko
         self.ko._tokenizer()
+        self.nouns('형태소 분석기 준비')   # Kiwi 는 첫 분석 때 모델을 읽는다(약 3초) — 첫 회수가 떠안지 않게 기동 때 끝낸다
         self.lock = threading.Lock()
         self.last_sync = self.last_full = 0.0
         self.df, self.n_docs, self.df_max_id = Counter(), 1, 0
@@ -735,15 +753,26 @@ class Engine:
                         if (t.tag.startswith('NN') and t.tag != 'NNB') or t.tag in {'SL', 'SN', 'SH'}]   # NNB: 의존명사(거·것·수)
         return list(dict.fromkeys(toks))
 
-    def _search(self, conn, match, project, limit):
-        sql = 'SELECT obs_id, bm25(ko_fts), project, body FROM ko_fts WHERE ko_fts MATCH ?'
-        params = [match]
+    @staticmethod
+    def _search(conn, match, project, limit):
+        """키워드 후보: (같은 프로젝트 상위 limit 건) + (전체 상위 limit 건, 겹침 제외). 행은 (obs_id, bm25, project, body).
+        점수만 먼저 매겨 줄을 세우고 본문은 고른 후보만 읽는다. 예전 질의는 맞은 기록(1.9만 건에서 평균 7,500건)의 본문을
+        모두 읽어 정렬하는 일을 두 번 해서, 동시 요청이 겹치면 이 단계만 4초까지 늘어 훅이 시간 초과로 끝났다(2026-12-25)."""
+        hits = conn.execute('SELECT rowid, bm25(ko_fts) FROM ko_fts WHERE ko_fts MATCH ?', (match,)).fetchall()
+        hits.sort(key=lambda r: (r[1], r[0]))   # rowid = obs_id(sb_fts_ko 가 그렇게 넣는다)
+        picked = []
         if project:
             tags = [project] if isinstance(project, str) else list(project)
-            sql += ' AND project IN (%s)' % ','.join('?' * len(tags))
-            params += tags
-        sql += ' ORDER BY bm25(ko_fts), obs_id LIMIT ?'
-        return conn.execute(sql, [*params, limit]).fetchall()
+            own = {r[0] for r in conn.execute('SELECT obs_id FROM ko_docs WHERE project IN (%s)' % ','.join('?' * len(tags)), tags)}
+            picked = [r for r in hits if r[0] in own][:limit]
+        seen = {r[0] for r in picked}
+        picked += [r for r in hits[:limit] if r[0] not in seen]
+        rows = {}
+        for i in range(0, len(picked), 500):
+            part = [r[0] for r in picked[i:i + 500]]
+            rows.update((r[0], r[1:]) for r in conn.execute(
+                'SELECT rowid, project, body FROM ko_fts WHERE rowid IN (%s)' % ','.join('?' * len(part)), part))
+        return [(oid, score, *rows[oid]) for oid, score in picked if oid in rows]
 
     def recall(self, query, project, limit):
         began, laps = time.time(), [time.perf_counter()]
@@ -768,9 +797,7 @@ class Engine:
                                           'vectors': 'busy', 'rerank': False, 'busy': True}, 'tokens': toks}
         try:
             with closing(self.ko.open_index(create=False)) as conn:
-                rows = self._search(conn, match, self.project_tags(project), width) if project else []
-                seen = {r[0] for r in rows}
-                rows += [r for r in self._search(conn, match, None, width) if r[0] not in seen]
+                rows = self._search(conn, match, self.project_tags(project) if project else None, width)
         finally:
             FTS_SLOTS.release()
         spent['fts'] = lap()
@@ -1004,6 +1031,21 @@ def serve(port, idle_hours):
                     return self._send(200, dict(engine.recall(q, project, limit), db=DB))
                 except Exception as exc:  # noqa: BLE001
                     return self._send(500, {'error': str(exc)[:300]})
+            if url.path in ('/vectors', '/keywords'):   # sb search 가 빌려 쓴다(borrow)
+                try:
+                    if (qs.get('db') or [''])[0] != DB or (qs.get('index') or [''])[0] != index_path():
+                        return self._send(409, {'error': 'different store'})
+                    q, projects = (qs.get('q') or [''])[0], qs.get('project') or None
+                    limit = max(1, min(1000, int((qs.get('limit') or ['20'])[0])))
+                    if url.path == '/keywords':
+                        engine.ko.ensure_current()   # sb search 는 방금 저장·수정한 기록도 보여야 한다(직접 읽을 때와 같은 계약)
+                        return self._send(200, {'items': engine.ko.search_ko(q, limit, projects=projects)})
+                    v = getattr(engine, 'vectors', None)
+                    if not v or getattr(v, 'source', None) != 'claude-mem':
+                        return self._send(404, {'error': 'no native vectors'})
+                    return self._send(200, {'items': v.search(q, limit, projects=projects)})
+                except Exception as exc:  # noqa: BLE001
+                    return self._send(500, {'error': str(exc)[:300]})
             return self._send(404, {'error': 'not found'})
 
     try:
@@ -1022,6 +1064,7 @@ def serve(port, idle_hours):
             if time.time() - state['last'] > idle_hours * 3600:
                 httpd.shutdown()
                 return
+            engine.sync()   # 오래 쉰 뒤 첫 질의가 밀린 색인과 겹쳐 시간 초과가 나지 않게 미리 따라간다(2026-12-25)
             if getattr(engine, 'vectors', None):   # 조용한 시간에는 질의가 없으니 질의만 기다리지 않는다
                 engine.vectors.maybe_refresh()
             if time.time() - last_relabel >= 3600:   # 한 시간마다: 업무 폴더에 섞인 도구 작업 기록 자동 분리(설정 있을 때만)

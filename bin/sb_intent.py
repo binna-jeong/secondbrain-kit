@@ -141,8 +141,33 @@ def embedder(col):
         return None
 
 
+def _native_examples(skip):
+    """claude-mem 17+ 내장 벡터: (사용자 프롬프트 벡터, 임베딩 함수, 모델 이름). 회수 서버의 질의 임베딩과 같은 모델이다."""
+    import numpy as np
+    from contextlib import closing
+    import sb_native_vectors as nv
+    with closing(nv._ro(nv._db())) as db:
+        model = nv.current_model(db)
+        rows = db.execute("SELECT v.scale, v.vector, p.prompt_text FROM search_vectors v JOIN user_prompts p ON p.id=v.doc_id "
+                          "WHERE v.doc_kind='prompt' AND v.chunk=0 AND v.model=?", (model,)).fetchall()
+    keep = [np.frombuffer(vec, dtype=np.int8).astype(np.float32) * scale
+            for scale, vec, text in rows if (text or '').strip()[:200] not in skip]
+    embedder = nv.Embedder(model)
+    return np.asarray(keep, dtype=np.float32), (lambda texts: [embedder(t) for t in texts]), model
+
+
 def run_train(quantile=QUANTILE, exclude=None, out=None) -> dict:
     import numpy as np
+    import sb_native_vectors
+    if sb_native_vectors.active():   # 회수 서버가 내장 벡터로 질의를 임베딩하므로 같은 모델로 학습해야 점수가 맞는다
+        pos, ef, name = _native_examples(set(exclude or []))
+        titles, neg_txt = work_titles(), negatives()
+        if len(pos) + len(titles) < MIN_POS or len(neg_txt) < MIN_NEG:
+            return {'status': 'skipped', 'reason': 'too few examples', 'n_pos': len(pos) + len(titles), 'n_neg': len(neg_txt)}
+        extra = [np.asarray(ef(titles), dtype=np.float32)] if titles else []
+        model = train(np.vstack(([pos] if len(pos) else []) + extra), np.asarray(ef(neg_txt), dtype=np.float32), quantile)
+        model['embedder'] = name
+        return _write_model(model, out)
     stack, col = _collection()
     try:
         r = col.get(where={'doc_type': 'user_prompt'}, include=['documents', 'embeddings'])
@@ -165,6 +190,10 @@ def run_train(quantile=QUANTILE, exclude=None, out=None) -> dict:
         model = train(pos, np.asarray(neg, dtype=np.float32), quantile)
     finally:
         stack.close()
+    return _write_model(model, out)
+
+
+def _write_model(model, out=None) -> dict:
     path = out or model_path()
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     tmp = str(path) + '.tmp'

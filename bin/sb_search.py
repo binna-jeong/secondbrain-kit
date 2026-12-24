@@ -317,11 +317,9 @@ def vector_search(query: str, scope: Scope, limit: int, chroma_path: str = None)
     if chroma_path is None:   # claude-mem 17+ 는 벡터를 자기 DB 에 둔다 — 옛 Chroma 는 그때부터 갱신되지 않는다
         import sb_native_vectors
         if sb_native_vectors.active():
-            native = sb_native_vectors.NativeVectors(background=False)
-            native.refresh()
-            found = native.search(query, limit, projects=projects)
+            found, error = sb_native_vectors.search_shared(query, limit, projects)
             if found is None:
-                return [], {'ok': False, 'error': native.error or '내장 벡터를 읽지 못함', 'chunks': 0, 'snapshot': None}
+                return [], {'ok': False, 'error': error or '내장 벡터를 읽지 못함', 'chunks': 0, 'snapshot': None}
             return [Hit(obs_id, score, 'vector') for obs_id, score in found], {
                 'ok': True, 'error': None, 'chunks': len(found), 'snapshot': None}
     path = _path(chroma_path, 'SB_CHROMA_PATH', str(sb_config.claude_mem_dir() / 'chroma'))
@@ -537,6 +535,10 @@ def _lexical(query: str, scope: Scope, limit: int, db_path: Optional[str]) -> Tu
     default_source = Path(sb_config.claude_mem_db()).expanduser().resolve()
     index = _path(None, 'SB_KO_INDEX', sb_config.sb_path('index', 'ko_fts.sqlite'))
     if source == _db_path(None) and (source == default_source or os.environ.get('SB_KO_INDEX')):
+        import sb_recalld
+        found = sb_recalld.borrow('/keywords', query, limit, _projects(scope) or None)
+        if found is not None:
+            return [Hit(obs_id, score, 'fts') for obs_id, score in dict(found).items()], 'ko'
         try:
             from sb_fts_ko import ensure_current, search_ko
         except ImportError:
