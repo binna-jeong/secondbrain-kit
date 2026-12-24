@@ -121,6 +121,7 @@ class NativeVectors:
                 stamp = db.execute("SELECT model, count(*), max(created_at_epoch), max(doc_id) FROM search_vectors "
                                    "WHERE doc_kind='observation' AND model=?", (model,)).fetchone()
                 if stamp == self.stamp and self.data:
+                    self.error = None   # 다시 읽혔다 — 지나간 오류(DB 잠김 등)를 남겨 두지 않는다
                     return
                 rows = db.execute("SELECT v.doc_id, v.scale, v.vector, o.project FROM search_vectors v JOIN observations o "
                                   "ON o.id=v.doc_id WHERE v.doc_kind='observation' AND v.model=?", (model,)).fetchall()
@@ -133,7 +134,8 @@ class NativeVectors:
                 self.data, self.embedder, self.model, self.stamp = (ids, mat, projects), embedder, model, stamp
                 self.error, self.opened = None, time.time()
         except Exception as exc:  # noqa: BLE001 — 벡터는 선택 기능: 실패하면 이전 것(없으면 키워드만)
-            self.error = str(exc)[:300]
+            self.error = '{}: {}'.format(type(exc).__name__, exc)[:300]
+            sys.stderr.write('sb_native_vectors: refresh failed: {}\n'.format(self.error))
         finally:
             self.loading.release()
 

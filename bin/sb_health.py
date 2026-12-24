@@ -22,6 +22,7 @@
   observer    관찰기(관측 생성 LLM) 연속 실패 수 (~/.claude-mem/observer-health.json)
   capture-marker  claude-mem 이 남긴 캡처 중단 표식(CAPTURE_BROKEN) 뒤로 새 관측이 없는지
   reranker    회수 서버 재순위기 적재 실패(패키지·모델 없음) — 회수는 돌지만 무관한 기록이 앞에 온다
+  recall-vectors  회수 서버가 벡터 없이 키워드로만 답하고 있는가(적재 실패·최근 회수 연속 off)
   capture·observer·capture-marker 가 걸리면 경고 줄이 '🚨 기록이 쌓이지 않음'으로 앞에 선다(판 경고 등에 묻히지 않게).
 
 결과는 SB_HOME/logs/health.json 에 남는다. 세션 시작 훅(session_context.py)이 경고 줄을 브리핑에 붙이고,
@@ -585,6 +586,57 @@ def check_reranker() -> Dict[str, Any]:
                 sb_recalld.RERANK_MODEL)}
 
 
+VECTOR_OFF_RUN = 5          # 서버가 뜬 뒤 최근 회수가 이만큼 연속으로 벡터 없이 끝났으면 꺼진 것으로 본다
+VECTOR_LOAD_GRACE = 300     # 서버가 뜬 뒤 이 시간(초)까지는 적재 중으로 보고 경고하지 않는다
+VECTOR_STALE_DAYS = 3       # 갱신 오류가 난 채 이만큼 옛 벡터로 답하고 있으면 경고
+
+
+def _recent_vector_states(since: float) -> List[str]:
+    """회수 훅 기록(recall.jsonl) 끝부분에서 since 뒤 회수의 벡터 사용 표시(on/off)를 오래된 것부터."""
+    out = []
+    try:
+        with open(sb_config.sb_path('logs', 'recall.jsonl'), 'rb') as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 200_000))
+            lines = f.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            ev = json.loads(line)
+            state = (ev.get('gate') or {}).get('vectors')
+            if state in ('on', 'off') and time.mktime(time.strptime(ev['ts'][:19], '%Y-%m-%dT%H:%M:%S')) >= since:
+                out.append(state)
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            continue
+    return out
+
+
+def check_recall_vectors() -> Dict[str, Any]:
+    """회수 서버가 실제로 벡터를 쓰고 있는가. 'vector' 점검은 저장 쪽만 세서, 서버가 벡터를 못 열고 키워드로만 답한
+    18일(2026-12-06~24) 동안 계속 정상으로 나왔다. 원인을 가리지 않고 결과(지금 상태·최근 회수)로 본다."""
+    if os.environ.get('SB_RECALLD_HYBRID', '1') == '0':
+        return {'ok': True, 'skipped': 'hybrid off by setting'}
+    try:
+        import sb_recalld
+        with urllib.request.urlopen(sb_recalld.base_url() + '/health', timeout=3) as r:
+            h = json.loads(r.read().decode('utf-8'))
+    except Exception as e:  # noqa: BLE001 — 서버가 꺼진 것은 'recall' 점검이 본다
+        return {'ok': True, 'skipped': 'health unavailable: {}'.format(type(e).__name__)}
+    started = float(h.get('started') or 0)
+    err, age = h.get('vectors_error'), h.get('vectors_age_s') or 0
+    states = _recent_vector_states(started)
+    tail = states[-VECTOR_OFF_RUN:]
+    why = None
+    if not h.get('vectors') and (err or time.time() - started > VECTOR_LOAD_GRACE):
+        why = err or '적재가 끝나지 않음'
+    elif len(tail) == VECTOR_OFF_RUN and set(tail) == {'off'}:
+        why = err or '최근 회수 {}건 연속 벡터 없이 답함'.format(VECTOR_OFF_RUN)
+    elif err and age > VECTOR_STALE_DAYS * 86400:
+        why = '{}일째 갱신 실패: {}'.format(int(age // 86400), err)
+    return {'ok': why is None, 'source': h.get('vectors_source') or 'chroma', 'recent': dict((s, states.count(s)) for s in set(states)),
+            'msg': '회수 벡터 검색 꺼짐 — 키워드로만 찾는 중({})'.format(str(why)[:120]) if why else ''}
+
+
 def recall_usage(days: int = 7) -> Dict[str, Any]:
     """활용 통계(정보용, 실패 판정 없음): 최근 N일 회수 주입·빈 결과·기간 질문 안내·확인 게이트 판정 수."""
     since = time.time() - days * 86400
@@ -748,6 +800,7 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
         out['chroma-owner'] = check_chroma_owner()
     if services:
         out['reranker'] = check_reranker()
+        out['recall-vectors'] = check_recall_vectors()
     out['usage'] = recall_usage()
     problems = [k for k, v in out.items() if isinstance(v, dict) and v.get('ok') is False]
     out['ok'] = not problems

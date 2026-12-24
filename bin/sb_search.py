@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
@@ -208,6 +209,17 @@ def _chroma_generation(source: sqlite3.Connection, path: Path) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def _staging_dir(snapshot: Path) -> Path:
+    """새 스냅샷을 만들 임시 폴더. 윈도우에서는 mkdtemp 를 쓰지 않는다 — Python 3.12.4+ 의 mkdtemp 는 상속을 끊고
+    SYSTEM·Administrators·소유자만 허용하는데, 이 폴더를 그대로 스냅샷 자리로 옮기므로 권한이 따라간다. 관리자 권한으로
+    한 번 돈 서버가 만든 칸(소유자 Administrators)을 다음부터 일반 권한 서버가 못 열어 벡터가 18일간 꺼져 있었다(2026-12-24)."""
+    if os.name != 'nt':
+        return Path(tempfile.mkdtemp(prefix=snapshot.name + '-', dir=snapshot.parent))
+    path = snapshot.parent / '{}-{}'.format(snapshot.name, uuid.uuid4().hex[:8])
+    path.mkdir()
+    return path
+
+
 @contextmanager
 def _vector_snapshot(path: Path, snapshot_path: Optional[str] = None,
                      ttl: Optional[float] = None) -> Iterator[str]:
@@ -253,9 +265,9 @@ def _vector_snapshot(path: Path, snapshot_path: Optional[str] = None,
                 yield str(snapshot)
                 return
             sb_lock.lock(readers, sb_lock.LOCK_UN)
-            # mkdtemp + rmtree(ignore_errors): on Windows a leftover handle must not
+            # rmtree(ignore_errors): on Windows a leftover handle must not
             # turn a successful publication into a cleanup exception.
-            temporary = Path(tempfile.mkdtemp(prefix=snapshot.name + '-', dir=snapshot.parent))
+            temporary = _staging_dir(snapshot)
             try:
                 staging = temporary / 'new'
                 staging.mkdir()

@@ -1,9 +1,11 @@
 """sb_health 점검·경고 문구와, 그것을 쓰는 야간 배치 순서·저장 자가복구 계약."""
 
+import contextlib
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from datetime import date, timedelta
@@ -608,6 +610,45 @@ class SaveSelfHealTests(unittest.TestCase):
                 patch.object(sb_health, 'ensure_worker') as ensure:
             sb_memory.save_memory('본문', '제목', 'proj', self.prov())
         ensure.assert_not_called()
+
+
+class RecallVectorsTests(unittest.TestCase):
+    """회수 서버가 벡터 없이 답하고 있으면 경고한다(2026-12-06~24 에 18일간 아무 경고가 없었다)."""
+
+    def check(self, health, states=(), started_ago=3600):
+        import io
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp) / 'logs'
+            logs.mkdir()
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now - 60))
+            old = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(now - 90000))
+            rows = [{'ts': old, 'gate': {'vectors': 'off'}}] * 9 + [{'ts': stamp, 'gate': {'vectors': s}} for s in states]
+            (logs / 'recall.jsonl').write_text('\n'.join(json.dumps(r) for r in rows), encoding='utf-8')
+            body = json.dumps(dict({'started': now - started_ago}, **health)).encode()
+            with patch.dict(os.environ, {'SB_HOME': tmp}), \
+                    patch.object(sb_health.urllib.request, 'urlopen', return_value=contextlib.closing(io.BytesIO(body))):
+                return sb_health.check_recall_vectors()
+
+    def test_load_error_warns(self):
+        r = self.check({'vectors': False, 'vectors_error': '[WinError 5] denied'})
+        self.assertFalse(r['ok'])
+        self.assertIn('WinError 5', r['msg'])
+
+    def test_loading_is_not_a_warning_until_grace_passes(self):
+        self.assertTrue(self.check({'vectors': False, 'vectors_error': None}, started_ago=20)['ok'])
+        self.assertFalse(self.check({'vectors': False, 'vectors_error': None}, started_ago=3600)['ok'])
+
+    def test_consecutive_off_answers_warn_even_if_server_says_loaded(self):
+        self.assertFalse(self.check({'vectors': True, 'vectors_error': None}, ['on'] + ['off'] * 5)['ok'])
+        self.assertTrue(self.check({'vectors': True, 'vectors_error': None}, ['off'] * 4 + ['on'])['ok'])
+
+    def test_answers_before_this_server_started_do_not_count(self):
+        self.assertTrue(self.check({'vectors': True, 'vectors_error': None}, ['on'])['ok'])
+
+    def test_refresh_error_with_fresh_vectors_waits(self):
+        self.assertTrue(self.check({'vectors': True, 'vectors_error': 'locked', 'vectors_age_s': 60})['ok'])
+        self.assertFalse(self.check({'vectors': True, 'vectors_error': 'locked', 'vectors_age_s': 5 * 86400})['ok'])
 
 
 if __name__ == '__main__':

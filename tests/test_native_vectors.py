@@ -89,6 +89,32 @@ class NativeVectorTest(unittest.TestCase):
         with mock.patch.object(sb_claude_mem, 'installed_version', return_value='18.0.0'):
             self.assertFalse(sb_health.check_claude_mem_version()['ok'])
 
+    @unittest.skipIf(np is None, 'numpy 없음')
+    def test_passing_error_clears_when_next_check_reads_again(self):
+        self.add_vectors([(1, 0, (100, 0))])
+        with mock.patch.object(nv, 'Embedder', lambda model: None):
+            v = nv.NativeVectors(background=False)
+            v.refresh()
+            v.error = 'OperationalError: database is locked'
+            v.refresh()
+        self.assertIsNone(v.error)
+
+
+class StagingDirTest(unittest.TestCase):
+    """스냅샷 자리로 옮겨질 폴더는 부모 권한을 물려받아야 한다 — 관리자 권한으로 만든 칸을 일반 권한 서버가 못 열던 원인."""
+
+    @unittest.skipUnless(os.name == 'nt', '윈도우 권한')
+    def test_inherits_parent_acl(self):
+        import subprocess
+        import sb_search
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / 'index'
+            parent.mkdir()
+            subprocess.run(['icacls', str(parent), '/grant', '*S-1-5-32-545:(OI)(CI)RX'], capture_output=True, check=True)
+            made = sb_search._staging_dir(parent / 'slot')
+            acl = subprocess.run(['icacls', str(made)], capture_output=True, check=True).stdout
+        self.assertIn(b'(I)(OI)(CI)(RX)', acl)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -94,8 +94,9 @@ def ensure_running(port=None):
         pyw = Path(python).with_name('pythonw.exe')
         python = str(pyw) if pyw.exists() else python
     cmd = [python, str(Path(__file__).resolve()), 'serve', '--port', str(port or PORT)]
-    kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
-                  env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
+    log = _open_log()
+    kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log or subprocess.DEVNULL, close_fds=True,
+                  env={**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUNBUFFERED': '1'})
     if os.name == 'nt':
         kwargs['creationflags'] = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     else:
@@ -104,7 +105,26 @@ def ensure_running(port=None):
         subprocess.Popen(cmd, **kwargs)
     except Exception:  # noqa: BLE001
         pass
+    finally:
+        if log:
+            log.close()
     return False
+
+
+def _open_log():
+    """상주 서버의 stderr 를 받을 logs/recalld.log. 예전엔 버려서 단계별 시간·벡터 적재 오류를 아무도 볼 수 없었다(2026-12-24).
+    5MB 를 넘으면 띄울 때 한 번 .1 로 넘긴다. 못 열면 None(서버는 그대로 띄운다)."""
+    path = Path(sb_config.sb_path('logs', 'recalld.log'))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if path.stat().st_size > 5_000_000:
+                os.replace(path, path.with_suffix('.log.1'))
+        except OSError:
+            pass   # 아직 없거나 다른 프로세스가 잡고 있음 — 이어서 쓴다
+        return open(path, 'ab')
+    except OSError:
+        return None
 
 
 # 하이브리드(2026-10-20): 키워드 후보 + 벡터 후보를 점수 결합한 뒤 한국어 재순위기로 섞어 고친다.
@@ -945,7 +965,8 @@ def serve(port, idle_hours):
     global DB
     DB = db_path()
     engine = None              # 포트를 먼저 잡고 나서 적재한다 — 이미 떠 있으면 Kiwi 적재 없이 바로 끝낸다
-    state = {'last': time.time()}
+    started = time.time()
+    state = {'last': started}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):  # noqa: D401 — 조용히
@@ -971,7 +992,7 @@ def serve(port, idle_hours):
                 v, rr = getattr(engine, 'vectors', None), getattr(engine, 'reranker', None)
                 vec = v.health() if v else {'vectors': False, 'vectors_error': None,
                                             'vectors_age_s': None, 'vectors_next_retry_s': None}
-                return self._send(200, dict({'ok': True, 'pid': os.getpid(), 'db': DB, 'hybrid': HYBRID}, **vec,
+                return self._send(200, dict({'ok': True, 'pid': os.getpid(), 'db': DB, 'hybrid': HYBRID, 'started': started}, **vec,
                                             reranker=bool(rr and rr.model is not None), reranker_error=rr and rr.error,
                                             reranker_backend=rr and rr.backend,
                                             reranker_pair_ms=rr and rr.pair_s and round(rr.pair_s * 1000)))
