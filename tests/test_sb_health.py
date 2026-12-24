@@ -428,6 +428,14 @@ class VectorBackfillTests(unittest.TestCase):
         self.restart.assert_called_once()
 
 
+class HiddenWindowTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'windows only')
+    def test_background_flags_hide_console(self) -> None:
+        flags = sb_health._detached()['creationflags']
+        self.assertTrue(flags & 0x08000000)    # CREATE_NO_WINDOW
+        self.assertFalse(flags & 0x00000008)   # DETACHED_PROCESS 와 같이 주면 NO_WINDOW 가 무시된다
+
+
 class RecallSelfTestTests(unittest.TestCase):
     def db(self, rows):
         import sqlite3

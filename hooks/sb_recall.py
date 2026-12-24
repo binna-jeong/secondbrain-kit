@@ -933,7 +933,7 @@ def spawn_correction_check(sid: str, prompt: str, cwd: str) -> None:
     import subprocess
     script = str(Path(__file__).resolve().parent / "sb_correction.py")
     try:
-        flags = {"start_new_session": True} if os.name != "nt" else {"creationflags": 0x00000008 | 0x00000200}
+        flags = {"start_new_session": True} if os.name != "nt" else {"creationflags": 0x00000200 | 0x08000000}   # NEW_GROUP | NO_WINDOW — DETACHED 는 창이 뜬다
         p = subprocess.Popen([sys.executable, script], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, **flags)
         if p.stdin:

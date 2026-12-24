@@ -325,7 +325,8 @@ def layer_fields(rules: list, corr: list) -> dict:
 def emit(harness: str, text: str) -> str:
     payload = {'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': text}}
     if harness == 'claude':
-        payload['systemMessage'] = '🗂 세컨브레인\n' + text
+        if os.environ.get('SB_SESSION_SHOW', '1') != '0':   # 0 이면 화면에는 띄우지 않고 에이전트에게만 넣는다
+            payload['systemMessage'] = '🗂 세컨브레인\n' + text
     return json.dumps(payload)  # ASCII 이스케이프: 윈도우 cp949 파이프에서도 인코딩 오류 없음
 
 

@@ -27,7 +27,7 @@ class _HookHarness(unittest.TestCase):
                         SB_LOOPS_PATH=str(self.ledger),
                         SB_PROJECT_ALIASES=str(self.aliases),
                         SB_STATE_BRIEFING='0', SB_RECALLD_AUTOSTART='0')
-        for key in ('SB_CORRECTION_QUEUE', 'SB_RECALL_STATE_DIR'):
+        for key in ('SB_CORRECTION_QUEUE', 'SB_RECALL_STATE_DIR', 'SB_SESSION_SHOW'):
             self.env.pop(key, None)
 
     def set_aliases(self, table: dict) -> None:
@@ -60,6 +60,12 @@ class SessionContextTests(_HookHarness):
     def test_codex_harness_omits_system_message(self) -> None:
         payload = self.run_hook([dict(id='c', title='c', project='openchat-bridge', status='open')],
                                 harness='codex')
+        self.assertNotIn('systemMessage', payload)
+        self.assertIn('[c]', payload['hookSpecificOutput']['additionalContext'])
+
+    def test_session_show_off_keeps_agent_context_only(self) -> None:
+        self.env['SB_SESSION_SHOW'] = '0'
+        payload = self.run_hook([dict(id='c', title='c', project='openchat-bridge', status='open')])
         self.assertNotIn('systemMessage', payload)
         self.assertIn('[c]', payload['hookSpecificOutput']['additionalContext'])
 
