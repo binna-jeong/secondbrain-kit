@@ -102,7 +102,6 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 
 - **공개 저장소다.** 개인 경로·계정명·키·기록을 커밋하지 않는다. 테스트 픽스처도 `demo` 같은 중립 이름을 쓴다. 커밋 전 `git grep -n -i -E "Users/[a-z]+/|api[_-]?key\s*=" -- .`로 확인.
 - 경로·포트·실행파일은 반드시 `sb_config`를 거친다(하드코딩 금지). 파일 잠금은 `sb_lock`(fcntl 직접 사용 금지).
-- 꺼져 있을 수 있는 로컬 서버에 GET 할 때는 `urlopen(sb_config.fail_fast(url), …)`로 부른다(윈도우는 닫힌 포트에서 요청마다 약 2초를 기다린다). 저장(POST)에는 쓰지 않는다 — 재시작 중인 워커를 기다려 주는 시간이다.
 - 맥·윈도우 양쪽을 생각한다: 경로 구분자, `os.pathsep`, 셸 차이, Codex `commandWindows`(윈도우 Codex는 `cmd.exe /C "<명령>"`으로 실행 — 역슬래시 경로, 공백 있을 때만 따옴표).
 - 훅은 어떤 오류에도 exit 0 — 세션을 막지 않는다.
 - Codex 훅 명령 문자열을 바꾸면 해시가 바뀌어 **재신뢰가 필요**하다(설치기가 처리). Codex hooks.json 항목은 기존 배열의 **맨 끝에만** 추가(신뢰 키가 인덱스 기반).
