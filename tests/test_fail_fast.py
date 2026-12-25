@@ -3,7 +3,9 @@
 import os
 import socket
 import sys
+import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -99,6 +101,23 @@ class ClosedPortTests(Base):
         with mock.patch.object(ctypes, 'WinDLL', side_effect=OSError('no dll')):
             self.assertIsInstance(self.failure(url), socket.timeout)
 
+    def test_just_launched_server_is_waited_for(self):
+        """띄운 직후에는 아직 포트를 안 잡았을 수 있다. 바로 거절받으면 회수 서버를 한 벌 더 띄운다."""
+        import sb_recalld
+        url = self.closed_url()
+        port = int(url.split(':')[2].split('/')[0])
+        env = {k: v for k, v in os.environ.items() if k not in ('SB_CLAUDE_MEM_DB', 'SB_KO_INDEX', 'SB_RECALLD_AUTOSTART')}
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {**env, 'SB_HOME': home}, clear=True):
+            with mock.patch.object(sb_recalld.subprocess, 'Popen') as popen, \
+                    mock.patch.object(sb_recalld, '_open_log', return_value=None):
+                self.assertFalse(sb_recalld.ensure_running(port))
+            popen.assert_called_once()
+            self.assertIsInstance(self.failure(url), socket.timeout)
+            self.assertIsInstance(self.failure(self.closed_url()), ConnectionRefusedError)   # 다른 포트는 그대로
+            old = time.time() - sb_config._LAUNCH_WAIT - 1
+            os.utime(sb_config._launch_mark(port), (old, old))
+            self.assertIsInstance(self.failure(url), ConnectionRefusedError)
+
     def test_listener_table(self):
         s, _url = self.listening()
         port = s.getsockname()[1]
@@ -125,6 +144,9 @@ class ScopeTests(Base):
     def test_only_windows_loopback_http(self):
         with mock.patch.object(sb_config, 'IS_WINDOWS', False):
             self.assertEqual(sb_config.fail_fast('http://127.0.0.1:9/x'), 'http://127.0.0.1:9/x')
+            with mock.patch.object(Path, 'write_bytes') as write:
+                sb_config.mark_launch(9)
+            write.assert_not_called()
         with mock.patch.object(sb_config, 'IS_WINDOWS', True):
             for url in ('http://example.invalid:9/x', 'https://127.0.0.1:9/x', 'http://192.0.2.1:9/x'):
                 self.assertEqual(sb_config.fail_fast(url), url)

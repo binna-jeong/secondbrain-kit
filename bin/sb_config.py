@@ -92,11 +92,12 @@ def worker_base_url() -> str:
 # 바쁜 서버를 꺼진 것으로 잘못 본다(대기열 5·동시 20: 실패 0 → 51%). 그래서 그 포트를 듣는 프로세스가 없을 때만 끈다.
 _FAIL_FAST = set()   # fail_fast 로 부른 (호스트, 포트)
 _FIRST_TRY = 0.03    # 떠 있는 로컬 서버는 1ms 안팎에 붙는다. 이 안에 못 붙을 때만 듣는 프로세스를 찾는다
+_LAUNCH_WAIT = 30    # 서버를 띄운 뒤 이 시간(초)까지는 아직 포트를 잡기 전일 수 있다고 본다
 
 
 def fail_fast(url: str) -> str:
     """url 을 그대로 돌려주되, 그 로컬 서버가 꺼져 있으면 urlopen 이 바로 거절받게 한다 — urlopen(fail_fast(url), …).
-    윈도우의 루프백 GET 에만 듣는다. 서버가 바쁘거나 적재 중이면 예전처럼 제한까지 기다리고, 프록시를 탈지는 urllib 이 그대로 정한다.
+    윈도우의 루프백 GET 에만 듣는다. 서버가 바쁘거나 적재 중이거나 방금 띄운 것(mark_launch)이면 예전처럼 기다리고, 프록시를 탈지는 urllib 이 그대로 정한다.
     저장(POST)은 뺐다: 다시 붙어 보는 2초 사이에 재시작한 워커가 돌아와 저장되기도 한다."""
     if IS_WINDOWS:
         import http.client
@@ -128,7 +129,7 @@ def _connect(address, timeout=None, source_address=None):
         for again in (False, True):
             sock = socket.socket(family, kind, proto)
             try:
-                if again and not _has_listener(address[1], family == socket.AF_INET6):
+                if again and not _has_listener(address[1], family == socket.AF_INET6) and not _just_launched(address[1]):
                     _no_resend(sock)
                 sock.settimeout(timeout - first if again else first)
                 sock.connect(target)
@@ -140,6 +141,29 @@ def _connect(address, timeout=None, source_address=None):
                 if not isinstance(exc, socket.timeout):
                     break
     raise error
+
+
+def _launch_mark(port: int) -> Path:
+    return Path(sb_path('logs', 'launch-%d.mark' % port))
+
+
+def mark_launch(port: int) -> None:
+    """port 의 서버를 지금 띄운다고 적는다. 뜨는 서버는 포트를 잡기까지 몇 초(실측 2.7초) 걸리는데, 그 사이에 바로 거절받으면
+    곧 답할 서버를 꺼진 것으로 보고 한 벌 더 띄운다. 그래서 띄운 직후에는 예전처럼 다시 붙어 보게 둔다."""
+    if IS_WINDOWS:
+        try:
+            _launch_mark(port).parent.mkdir(parents=True, exist_ok=True)
+            _launch_mark(port).write_bytes(b'')
+        except OSError:
+            pass
+
+
+def _just_launched(port: int) -> bool:
+    import time
+    try:
+        return time.time() - _launch_mark(port).stat().st_mtime < _LAUNCH_WAIT
+    except OSError:
+        return False
 
 
 def _has_listener(port: int, ipv6: bool) -> bool:

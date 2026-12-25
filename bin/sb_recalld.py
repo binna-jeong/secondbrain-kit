@@ -118,6 +118,7 @@ def ensure_running(port=None):
         kwargs['creationflags'] = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     else:
         kwargs['start_new_session'] = True
+    sb_config.mark_launch(port or PORT)
     try:
         subprocess.Popen(cmd, **kwargs)
     except Exception:  # noqa: BLE001
