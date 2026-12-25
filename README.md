@@ -242,7 +242,8 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_VAULT_LLM_URL`, `SB_VAULT_MODEL`, `SB_VAULT_LLM_KEY` | 없음 | 볼트 분석의 이름 다듬기 LLM(OpenAI 호환). 없으면 교정 감지 설정을 쓴다 |
 | `SB_VAULT_NUDGE` | `1` | `0`이면 세션 시작의 볼트 재분석 알림을 끈다 |
 | `SB_OLLAMA_URL` | `http://127.0.0.1:11434` | 기록층 감시가 확인하는 Ollama 주소 |
-| `SB_RELABEL_KEEP` | `5` | 재분류할 때 만드는 DB 백업의 보존 개수 |
+| `SB_RELABEL_BACKUP_HOURS` | `24` | 재분류 전 DB 백업을 새로 뜨는 간격(시간). 이 안에 뜬 재분류 백업이 있으면 그것을 쓴다. `0`이면 매번 새로 뜬다. 되돌리기(`sb relabel --undo`)는 백업이 아니라 `$SB_HOME/logs/relabel/`의 기록 파일을 쓰므로 이 값과 무관하다 |
+| `SB_RELABEL_KEEP` | `5` | 재분류할 때 만드는 DB 백업의 보존 개수. 위 간격이 기본값이면 재분류가 있던 최근 5일치가 남는다 |
 | `SB_SAVE_ALLOW_EXCLUDED` | 없음 | `1`이면 수집 제외 프로젝트에도 `sb save`를 허용한다(기본은 차단) |
 | `SB_CODEX_CAPTURE_EXEC` | 없음 | `1`이면 `codex exec` 자동화 세션도 캡처한다 |
 | `SB_CODEX_SKIP` | 없음 | `1`이면 그 Codex 세션을 캡처하지 않는다 |
