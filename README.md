@@ -165,7 +165,7 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 
 사용자 발화가 교정처럼 보이면("아니야", "하지 마", "앞으로는" 같은 표현) 회수 훅이 `hooks/sb_correction.py`를 백그라운드로 띄운다. 판정기는 OpenAI 호환 LLM에 "오래 지킬 규칙을 담은 교정인가"를 묻고, 그렇다면 후보 대기열(`~/.secondbrain/index/correction_candidates.jsonl`)에 쌓는다. 같은 세션의 다음 프롬프트에 `[교정 감지]`로 최대 3건 알리고, 세션이 끝나 못 알린 후보는 같은 폴더의 다음 세션 시작 브리핑에 한 번 보여 준다(최근 7일, 최대 3건).
 
-**기본은 꺼져 있다.** LLM 주소와 모델이 둘 다 있어야 판정하고, 없으면 판정기가 아무것도 하지 않는다. 켜려면 둘 중 하나를 설정한다(환경변수가 파일보다 우선).
+**기본은 꺼져 있다.** LLM 주소와 모델이 둘 다 있어야 판정하고, 없으면 판정기를 띄우지도 않는다. 켜려면 둘 중 하나를 설정한다(환경변수가 파일보다 우선).
 
 - 파일 `~/.secondbrain/index/correction_llm.json`: `{"url": "<OpenAI 호환 /chat/completions 전체 주소>", "model": "<모델 이름>", "key": "<필요할 때만>"}`
 - 환경변수 `SB_CORRECTION_LLM_URL`, `SB_CORRECTION_MODEL`, `SB_CORRECTION_LLM_KEY`

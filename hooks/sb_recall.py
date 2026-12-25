@@ -933,6 +933,14 @@ def spawn_correction_check(sid: str, prompt: str, cwd: str) -> None:
         return
     import subprocess
     script = str(Path(__file__).resolve().parent / "sb_correction.py")
+    try:   # 판정 LLM 설정이 없으면 판정기는 켜지자마자 끝난다 — 띄우지 않는다. 설정을 못 읽으면 예전처럼 띄워 판정기가 정하게 둔다
+        sys.path.insert(0, os.path.dirname(script))
+        from sb_correction import _llm_conf
+        conf = _llm_conf()
+        if not (conf["url"] and conf["model"]):
+            return
+    except Exception:
+        pass
     try:
         flags = {"start_new_session": True} if os.name != "nt" else {"creationflags": 0x00000200 | 0x08000000}   # NEW_GROUP | NO_WINDOW — DETACHED 는 창이 뜬다
         p = subprocess.Popen([sb_config.python_exe(), script], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
