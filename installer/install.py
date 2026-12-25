@@ -662,7 +662,7 @@ def _add(hooks: dict, event: str, matcher, command: str, timeout: int) -> None:
     hooks.setdefault(event, []).append(group)
 
 
-# exec 형식(args)은 Claude Code 2.1.139 에 들어왔다(공식 CHANGELOG). 그 전 판은 args 를 버리고 command 만 셸로 돌린다.
+# exec 형식(args)은 Claude Code 2.1.139 에 들어왔다(공식 CHANGELOG). 그 전 판은 모르는 args 를 버리고 command 만 셸로 돌린다고 보고 대비한다(미확인).
 MIN_CLAUDE_FOR_EXEC_HOOK = (2, 1, 139)
 # 키트가 거는 Claude 훅의 스크립트와 인자
 CLAUDE_HOOK_ARGV = (('hooks/session_context.py', '--harness', 'claude'), ('hooks/sb_recall.py',), ('hooks/sb_error_recall.py',),
@@ -673,7 +673,7 @@ def exec_hook_python(cur: dict, version: tuple) -> list:
     """exec 형식 훅의 [실행 파일, 파이썬 옵션…]. []면 지금까지의 셸 문자열로 둔다.
     윈도우의 셸 문자열은 이벤트마다 프로세스 4개를 만든다(bash 껍데기 → bash → venv 껍데기 → 파이썬). 셸과 껍데기를 빼면 1개다.
     맥·리눅스는 그대로 둔다: venv 파이썬이 링크라 껍데기가 없고 sh 는 몇 ms 이며, Stop 은 파이썬을 안 띄우는 stop_gate_cmd 가 더 빠르다.
-    command 는 역슬래시 경로로 둔다. args 를 모르는 옛 판이 이 설정을 읽어도 bash 가 역슬래시를 지워 '없는 명령'(127)으로 바로 끝난다.
+    command 는 역슬래시 경로로 둔다. args 를 모르는 옛 판이 command 만 셸로 돌려도 bash 가 역슬래시를 지워 '없는 명령'(127)으로 바로 끝난다.
     / 로 적으면 파이썬이 떠서 훅 입력(JSON)을 프로그램으로 읽는다."""
     off = (cur.get('env') or {}).get('SB_HOOK_EXEC', os.environ.get('SB_HOOK_EXEC', '1'))
     if not IS_WIN or str(off) == '0' or version < MIN_CLAUDE_FOR_EXEC_HOOK or not VPY.exists():
