@@ -111,6 +111,12 @@ class Unchanged15Tests(UnchangedTests):
 
 
 class ChangeTests(Ledger):
+    def setUp(self):
+        super().setUp()
+        for obs_id in range(101, 211):   # 고치는 1~5번이 '끝 100행' 밖에 있어야 다른 성분이 저마다 제 몫을 하는지 드러난다
+            self.insert(obs_id, '배 %d' % obs_id)
+        ko.build()
+
     def test_every_indexed_column_insert_and_delete_is_seen(self):
         changes = [("UPDATE observations SET %s = '바나나' WHERE id = 2" % column) for column in
                    ('title', 'subtitle', 'narrative', 'text', 'facts', 'concepts', 'project')]
@@ -131,7 +137,7 @@ class ChangeTests(Ledger):
         # rebuild 는 FTS5 구조 레코드의 쓰기 횟수를 처음으로 되돌려, 크기가 비슷한 수정 뒤에는 레코드가 옛것과 똑같아진다
         block = 'SELECT block FROM observations_fts_data WHERE id = 10'
         for sql, pages in (("UPDATE observations SET title = '바나나 둘 셋' WHERE id = 2", False),   # 토큰 수가 다름
-                           ("UPDATE observations SET title = '포도 2' WHERE id = 2", True)):          # 토큰 수까지 같음
+                           ("UPDATE observations SET title = '포도 둘 셋' WHERE id = 2", True)):     # 바로 앞과 토큰 수까지 같음
             with self.subTest(sql=sql):
                 if pages:
                     self.db.executescript(PAGES)
@@ -146,20 +152,20 @@ class ChangeTests(Ledger):
     def test_restored_backup_that_grew_the_same_way_is_seen(self):
         backup = self.root / 'backup.db'
         shutil.copy(self.source, backup)
-        self.insert(6, '포도 하나')
+        self.insert(300, '포도 하나')
         ko.ensure_current()
         self.db.close()
         shutil.copy(backup, self.source)
         self.connect()
         self.assertEqual(self.compared()[0]['removed'], 1)
-        self.insert(6, '포도 하나')
+        self.insert(300, '포도 하나')
         ko.ensure_current()
         self.db.close()
         shutil.copy(backup, self.source)
         self.connect()
-        self.insert(6, '참외 하나')   # 번호·프로젝트·토큰 수·쓰기 횟수가 모두 같고 내용만 다르다
+        self.insert(300, '참외 하나')   # 번호·프로젝트·토큰 수·쓰기 횟수가 모두 같고 내용만 다르다
         self.assertEqual(self.compared()[0]['indexed'], 1)
-        self.assertEqual([row[0] for row in ko.search_ko('참외', 10)], [6])
+        self.assertEqual([row[0] for row in ko.search_ko('참외', 10)], [300])
 
     def test_edit_while_the_trigger_was_dropped_is_seen(self):
         trigger = self.db.execute(AU).fetchone()[0]
