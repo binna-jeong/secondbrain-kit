@@ -301,6 +301,24 @@ class ExecInstallTest(unittest.TestCase):
         self.assertEqual(self.flat(again), [x for e in once for x in [(e, user), (e, once[e][0]['hooks'][0])]])
         self.assertEqual(self.install(), again)
 
+    def test_reinstall_keeps_async_and_longer_timeout_of_kit_hooks(self):
+        # 재설치 전 형식(셸 문자열·exec)과 재설치 뒤 형식이 무엇이든 같다
+        for before in (self.shell_form, lambda: self.install({})):
+            for off in ({}, {'env': {'SB_HOOK_EXEC': '0'}}):
+                hooks, plain = before(), dict(self.flat(self.install(dict(off))))
+                hooks['UserPromptSubmit'][0]['hooks'][0].update({'timeout': 60, 'async': True})
+                hooks['Stop'][0]['hooks'][0]['timeout'] = 2                                      # 키트 값보다 짧다
+                hooks['SubagentStart'][0]['hooks'][0].update({'timeout': True, 'async': 'yes'})   # 뜻을 알 수 없는 값
+                hooks['PreToolUse'].append({'hooks': [{'type': 'command', 'command': 'node mine.js', 'timeout': 900, 'async': True}]})
+                got = self.install(dict(off, hooks=hooks))
+                self.assertEqual(got.pop('PreToolUse')[0], hooks['PreToolUse'][1])   # 사용자 훅은 그대로
+                got = dict(self.flat(got))
+                self.assertEqual(got.pop('UserPromptSubmit'), dict(plain['UserPromptSubmit'], timeout=60, **{'async': True}))
+                self.assertEqual(got, {e: h for e, h in plain.items() if e in got})
+                again = self.install()
+                self.assertEqual(self.install(), again)
+                self.assertEqual(dict(self.flat(again))['UserPromptSubmit']['timeout'], 60)
+
     def test_uninstall_removes_exec_hooks_only(self):
         user = {'type': 'command', 'command': 'node', 'args': ['mine.js']}
         self.install({'hooks': {'Stop': [{'hooks': [user]}]}})

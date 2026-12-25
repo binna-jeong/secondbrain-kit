@@ -688,6 +688,34 @@ def _use_exec_form(hooks: dict, python: list) -> None:
             h.update(command=python[0], args=python[1:] + [str(KIT / argv[0])] + list(argv[1:]))
 
 
+def _kit_commands(hooks: dict):
+    """키트가 건 명령 훅마다 ((이벤트, 스크립트 이름들), 훅)."""
+    for event, groups in (hooks or {}).items():
+        for h in (h for g in groups for h in g.get('hooks', [])):
+            if h.get('type', 'command') == 'command' and _is_ours(_hook_text(h)):
+                yield (event, frozenset(_script_stems(_hook_text(h)))), h
+
+
+def _seconds(hook: dict):
+    value = hook.get('timeout')
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def _keep_tuning(old: dict, new: dict) -> None:
+    """사용자가 키트 훅에 손으로 넣은 async 와 키트 값보다 긴 timeout 을 새 항목에 이어 붙인다 — 재설치가 말없이 되돌리지 않게.
+    짧은 timeout 은 잇지 않는다: 예전 키트의 짧은 값과 구분할 수 없고, 짧으면 훅 결과가 통째로 버려진다."""
+    was = {}
+    for key, h in _kit_commands(old):
+        a, t = was.get(key, (False, 0))
+        was[key] = (a or h.get('async') is True, max(t, _seconds(h)))
+    for key, h in _kit_commands(new):
+        a, t = was.get(key, (False, 0))
+        kept = dict({'async': True} if a else {}, **({'timeout': t} if t > _seconds(h) else {}))
+        if kept:
+            h.update(kept)
+            say('  직접 고친 값 유지: %s %s' % (key[0], ', '.join('%s=%s' % kv for kv in kept.items())))
+
+
 # 세션 시작·회수 훅의 실행 제한(초). 저사양 윈도우에서 파이썬 기동만 2~9초(2026-09-27 8초→15초)이고, 회수 훅 안의 대기는
 # recalld 5초(2026-11-22 3→5초) + 워커 폴백 3초다. 15초는 여유가 없어, claude-mem 워커 콜드부팅이 CPU·디스크를 같이 쓰는 순간에는
 # 넘겨서 결과가 통째로 버려졌다(실패 안내도 못 남단다, 이슈 #12). 훅 안의 대기는 따로 끊기므로 평소 속도는 그대로다.
@@ -709,7 +737,8 @@ def claude_hooks(args) -> None:
     say('\n[6] Claude Code 훅')
     path = HOME / '.claude' / 'settings.json'
     cur = read_json(path)
-    hooks = _strip_ours(cur.get('hooks', {}))
+    old = cur.get('hooks', {})
+    hooks = _strip_ours(old)
     _add(hooks, 'SessionStart', 'startup|resume|clear|compact',
          py_cmd('hooks/session_context.py', '--harness', 'claude'), HOOK_TIMEOUT)
     _add(hooks, 'UserPromptSubmit', None, py_cmd('hooks/sb_recall.py'), HOOK_TIMEOUT)
@@ -728,6 +757,7 @@ def claude_hooks(args) -> None:
     cur['hooks'] = hooks
     python = exec_hook_python(cur, version)
     _use_exec_form(hooks, python)
+    _keep_tuning(old, hooks)
     say('  명령 훅 형식: ' + ('셸 없이 바로 실행 — ' + python[0] if python else '셸 문자열'))
     env = cur.setdefault('env', {})
     env.setdefault('SB_HOME', str(SB_HOME))
