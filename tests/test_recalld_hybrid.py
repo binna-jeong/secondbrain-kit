@@ -470,7 +470,7 @@ class IncrementalSyncTests(unittest.TestCase):
         e.last_sync = e.last_full = 0.0
         with patch.object(e.ko, 'ensure_current', wraps=e.ko.ensure_current) as full:
             e._sync_now()
-        full.assert_called_once()
+        full.assert_called_once_with(verify=True)   # 원장 지문이 같아도 모든 행을 대조한다
 
     def test_restart_serves_existing_index_while_full_pass_runs_behind(self) -> None:
         # 키트 갱신으로 Kiwi 판이 바뀐 PC: 기동 재구축이 끝날 때까지 회수가 매번 시간 초과였다(2026-12-05)
