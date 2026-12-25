@@ -61,11 +61,11 @@ irm https://raw.githubusercontent.com/fivetaku/secondbrain-kit/main/bootstrap.ps
 2. `npx claude-mem@<권장판> install`(권장판은 `bin/sb_claude_mem.py`의 `RECOMMENDED`, `SBKIT_CLAUDE_MEM_VERSION`으로 바꿀 수 있다) — Claude Code 플러그인 등록, bun/uv 설치. 이어서 chroma-mcp 고정 도구 설치(설치된 워커의 인자 + `pydantic<2.14`로 `uv tool install`, 기준값은 `bin/sb_claude_mem.py`) — 2026-10-12에 uvx가 pydantic 2.14를 받아 오자 chroma-mcp 0.2.6이 시작하자마자 ImportError로 죽고 벡터 동기화가 4시간 넘게 멈췄다. claude-mem 워커는 자기 인자로 chroma-mcp를 띄우지만, 조건에 맞는 설치 도구가 있으면 uvx가 그것을 다시 쓰므로 고정이 워커에도 걸린다([docs/embedding.md](docs/embedding.md#chroma-mcp-버전-고정))
 3. BGE-m3-ko GGUF를 받아 Ollama `bge-m3-ko` 생성(실패 시 `bge-m3`), Chroma 컬렉션을 한국어 임베딩으로 선생성, `~/.chroma_env`
 4. claude-mem 설정(한국어 관측 모드, 주입량) — 이미 있는 값은 건드리지 않음
-5. Claude Code 훅 6종 (`~/.claude/settings.json`, 기존 훅은 보존): SessionStart · UserPromptSubmit · PreToolUse(AskUserQuestion) · Stop · SubagentStart · PostToolUseFailure. PostToolUseFailure(오류 시점 회수)는 Claude Code 2.1.119 이상에서만 걸고, 그보다 낮으면 5종이다 — 2.1.101 이전 버전은 모르는 이벤트가 하나라도 있으면 settings.json 전체를 무시하기 때문이다. Stop 훅은 과거 맥락 질문 표식(`$SB_HOME/logs/recall-gate/*.needs`)이 있을 때만 파이썬을 띄우는 셸 명령이다(응답마다 도는 훅이라 파이썬 기동이 느린 PC에서 지연이 쌓였다). 윈도우에서는 다른 키트 훅과 같이 Claude Code가 훅을 Git Bash로 돌리는 것을 전제로 한다. 같은 역할의 사용자 훅이 이미 있으면 그 이벤트는 건너뛴다
+5. Claude Code 훅 6종 (`~/.claude/settings.json`, 기존 훅은 보존): SessionStart · UserPromptSubmit · PreToolUse(AskUserQuestion) · Stop · SubagentStart · PostToolUseFailure. PostToolUseFailure(오류 시점 회수)는 Claude Code 2.1.119 이상에서만 걸고, 그보다 낮으면 5종이다 — 2.1.101 이전 버전은 모르는 이벤트가 하나라도 있으면 settings.json 전체를 무시하기 때문이다. Stop 훅은 과거 맥락 질문 표식(`$SB_HOME/logs/recall-gate/*.needs`)이 있을 때만 파이썬을 띄우는 셸 명령이다(응답마다 도는 훅이라 파이썬 기동이 느린 PC에서 지연이 쌓였다). Claude Code 2.1.340 이상이고 회수 서버를 자동으로 띄우는 설정이면, 회상 게이트가 맡는 Stop · SubagentStart · PreToolUse(AskUserQuestion)는 명령 대신 떠 있는 회수 서버에 묻는 **HTTP 훅**(`http://127.0.0.1:37791/hook/gate`)으로 건다. 판정은 같고 이벤트마다 프로세스를 만들지 않는다. 서버가 꺼져 있는 동안에는 이 세 훅이 빠진다(답변은 막지 않는다). 샌드박스·프록시·`allowedHttpHookUrls`처럼 막힐 수 있는 설정이 보이거나 옛 코드의 서버가 떠 있으면 명령 훅으로 두고 이유를 찍는다. 끄려면 `SB_GATE_HTTP=0`. 윈도우에서 명령 훅은 다른 키트 훅과 같이 Claude Code가 훅을 Git Bash로 돌리는 것을 전제로 한다. 같은 역할의 사용자 훅이 이미 있으면 그 이벤트는 건너뛴다
 6. Codex: claude-mem 플러그인(검색 MCP·스킬) 설치, 플러그인 훅은 끄고 키트의 캡처 훅으로 대체(`codex exec` 자동화 제외), **훅 신뢰 등록**까지 자동. 키트 훅은 SessionStart(브리핑)·UserPromptSubmit(회수)이고, 오류 시점 회수·회상 게이트는 Claude 전용이다
 7. 규칙 블록 삽입, `sb` 명령 설치, 스케줄 등록(한국어 색인 매시, 야간 정리 05:07)
 
-상주 회수 서버(`sb_recalld`)는 스케줄로 띄우지 않는다. 세션 시작 훅·`sb recall`·`sb health --fix`가 꺼져 있으면 띄우고, 6시간 질의가 없으면 스스로 꺼진다.
+상주 회수 서버(`sb_recalld`)는 스케줄로 띄우지 않는다. 세션 시작 훅·`sb recall`·`sb health --fix`가 꺼져 있으면 띄우고, 6시간 동안 질의와 게이트 훅 요청이 없으면 스스로 꺼진다.
 
 설치 뒤: `./install.sh --doctor` 로 전 항목 점검 → 새 Claude/Codex 세션을 열고 아무 도구나 한 번 쓰면 캡처가 시작된다.
 
@@ -150,7 +150,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 - 재순위(선택): venv에 `sentence-transformers`가 있고 재순위 모델(기본 `nlpai-lab/KURE-Reranker-nano`)이 로컬 캐시에 있을 때만 켜진다. 키트는 둘 다 설치하지 않으며, 없으면 합친 순위를 그대로 쓴다.
   - 장치: 맥은 Apple GPU(mps). 인텔 내장 그래픽이 있는 PC는 venv에 `openvino`를 넣으면 그 GPU로 돈다(처음 한 번 모델을 `SB_HOME/models`에 변환하고 컴파일 결과를 캐시한다). 그래픽 가속이 없는 저전력 노트북 CPU는 후보 30개 재순위가 수십 초 걸려(2026-12-05 배터리 상태 51초) 사실상 쓸 수 없다. 같은 PC의 내장 그래픽은 입력 256토큰에서 1.5초였다.
   - 시간 예산: 후보 한 쌍에 걸리는 시간을 재어 `SB_RECALLD_RERANK_BUDGET`(1.5초) 안에 드는 상위 후보만 재순위한다. 2개도 못 들면 재순위 없이 답하고, 10분마다 뒤에서 다시 잰다(전원 연결로 빨라지면 다시 쓴다). 앞 재순위가 아직 돌고 있거나 예산의 2배를 넘기면 기다리지 않는다. 그래서 재순위가 느려도 회수가 빈손이 되지 않는다. 장치·한 쌍 시간은 `/health`의 `reranker_backend`·`reranker_pair_ms`.
-- 기동·종료: 세션 시작 훅·`sb recall`·`sb health --fix`가 꺼져 있으면 띄운다. 6시간 질의가 없으면 스스로 꺼진다. doctor의 `회수 상주 서버 ⚠ 꺼짐`은 새 세션을 열면 사라진다.
+- 기동·종료: 세션 시작 훅·`sb recall`·`sb health --fix`가 꺼져 있으면 띄운다. 6시간 동안 질의와 게이트 훅 요청이 없으면 스스로 꺼진다. doctor의 `회수 상주 서버 ⚠ 꺼짐`은 새 세션을 열면 사라진다.
 - 대기 시간: 프롬프트별 회수는 서버 응답을 5초(`SB_RECALLD_TIMEOUT`, 2026-11-22 3초→5초: 부하가 몰릴 때 3초로는 회수의 17.5%가 빈손) 기다린다. 2026-10-20 재순위를 켠 뒤 질의당 0.4~0.9초가 실측돼, 예전 1.5초로는 느린 PC에서 결과가 버려졌다. 서버가 아직 안 떴거나 답하지 않으면 그 프롬프트만 claude-mem 워커 검색으로 대신한다. 둘 다 실패하면 '관련 기록 없음'과 구분되는 `[세컨브레인 회수 실패]` 안내를 넣는다.
 
 ### 오류 시점 회수
@@ -198,10 +198,10 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_RECALL_ORDER` | `date` | 회수 주입 순서. `date`는 같은 프로젝트 먼저, 그 안에서 날짜 최신순. `relevance`는 회수 서버의 관련도 순서를 지키고 같은 프로젝트만 앞으로(실험, 측정 뒤 기본값 결정) |
 | `SB_RECALL_ROOT_PROJECT` | `0` | `1`이면 하위 폴더에서 연 세션도 워크스페이스 루트(경로 별칭 → `.git`·`CLAUDE.md`·`AGENTS.md`가 있는 폴더) 이름으로 회수하고 `sb save`도 그 이름으로 저장한다(실험) |
 | `SB_RECALLD_INTENT_MODE` | `shadow` | 질의 의도 판정기(`bin/sb_intent.py`). 모델 파일이 있을 때만 켜지고, `shadow`는 점수만 기록하며 `enforce`일 때만 '일 질문이 아닌' 프롬프트의 주입을 막는다 |
-| `SB_RECALLD_PORT` | `37791` | 상주 회수 서버 포트 |
+| `SB_RECALLD_PORT` | `37791` | 상주 회수 서버 포트. 회상 게이트 HTTP 훅의 주소에도 들어가므로 바꾸면 설치기를 다시 돌린다 |
 | `SB_RECALLD_URL` | 없음 | 오류 시점 회수와 `sb context`가 쓸 회수 서버 주소(없으면 `http://127.0.0.1:<SB_RECALLD_PORT>`). 프롬프트별 회수는 이 값을 쓰지 않는다 |
-| `SB_RECALLD_IDLE_HOURS` | `6` | 이 시간 동안 질의가 없으면 서버가 스스로 꺼진다 |
-| `SB_RECALLD_AUTOSTART` | `1` | `0`이면 훅·명령이 서버를 자동으로 띄우지 않는다 |
+| `SB_RECALLD_IDLE_HOURS` | `6` | 이 시간 동안 질의와 게이트 훅 요청이 없으면 서버가 스스로 꺼진다 |
+| `SB_RECALLD_AUTOSTART` | `1` | `0`이면 훅·명령이 서버를 자동으로 띄우지 않는다(설치기도 회상 게이트를 명령 훅으로 건다) |
 | `SB_RECALLD_RERANK` | `1` | `0`이면 재순위를 끈다(재순위 패키지·모델이 있을 때만 의미가 있다) |
 | `SB_RERANK_MODEL` | `nlpai-lab/KURE-Reranker-nano` | 재순위 모델. 로컬 캐시에 있어야 한다(내려받지 않는다) |
 | `SB_RECALLD_RERANK_BUDGET` | `1.5` | 재순위에 쓸 시간(초). 이 안에 드는 상위 후보만 재순위한다 |
@@ -216,7 +216,9 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | **세션 시작·회상 게이트** | | |
 | `SB_SESSION_CONTEXT` | `1` | `0`이면 세션 시작 훅 전체를 끈다 |
 | `SB_STATE_BRIEFING` | `1` | `0`이면 브리핑의 확정 사실·미결 부분을 뺀다 |
-| `SB_STOP_GATE` | `1` | `0`이면 Stop 게이트(과거 맥락 질문에 회상 없이 끝내면 1회 되돌림)를 끈다 |
+| `SB_STOP_GATE` | `1` | `0`이면 Stop 게이트(과거 맥락 질문에 회상 없이 끝내면 1회 되돌림)를 끈다. HTTP 훅에는 요청 헤더로 전해진다 |
+| `SB_GATE_HTTP` | `1` | **설치기가 읽는다.** `0`이면 회상 게이트를 HTTP 훅으로 걸지 않고 명령 훅으로 둔다. `~/.claude/settings.json`의 `env`에 적고 설치기를 다시 돌린다 |
+| `SB_RECALL_GATE_DIR` | `$SB_HOME/logs/recall-gate` | 게이트 표식 폴더. 설치할 때 이 값이 있으면 명령 훅으로 건다. HTTP 훅을 건 뒤에 다른 값으로 바꾸면 서버가 요청을 거절한다(남의 폴더를 보고 판정하거나 지우지 않게) |
 | **기록층 감시** | | |
 | `SB_HEALTH` | `1` | `0`이면 세션 시작 때 기록층 점검을 하지 않는다 |
 | `SB_HEALTH_AUTOFIX` | `1` | `0`이면 점검만 하고 자동 복구는 띄우지 않는다 |

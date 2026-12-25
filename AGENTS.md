@@ -15,12 +15,12 @@ Claude Code 훅 ─┐   Codex 훅(hooks/codex_hook.py: exec 자동화 제외) �
 회수   bin/sb_recalld.py 상주 회수 서버(127.0.0.1:37791, 형태소 색인+벡터, 재순위는 패키지·모델이 있을 때만). 세션 시작·sb recall 때 뜨고 6시간 유휴면 종료
 주입   hooks/session_context.py (세션 시작 브리핑·기록층 경고·못 알린 교정 후보), hooks/sb_recall.py (프롬프트별 ID·제목, 교정 감지 판정기 기동),
        hooks/sb_error_recall.py (Claude 도구 실패 시 같은 오류 기록), hooks/sb_correction.py (교정 판정, LLM 설정 없으면 꺼짐),
-       hooks/recall_gate.py (Claude 질문 전·종료 전 회상 강제, 서브에이전트 안내)
+       hooks/recall_gate.py (Claude 질문 전·종료 전 회상 강제, 서브에이전트 안내. HTTP 훅이면 회수 서버의 POST /hook/gate 가 같은 판정을 돌려준다)
 규칙   ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md 의 <!-- secondbrain-kit:begin/end --> 블록 (원문: templates/memory-rules.md)
 배치   bin/nightly.py (매일 05:07: [pii] → preflight → ko-index → automemory → rules → snapshot → health), bin/sb_fts_ko.py build (매시간)
 ```
 
-키트가 거는 Claude Code 훅은 6종이다: SessionStart · UserPromptSubmit · PreToolUse(AskUserQuestion) · Stop · SubagentStart · PostToolUseFailure. PostToolUseFailure는 Claude Code 2.1.119 이상에서만 등록하므로 그보다 낮으면 5종이다(2.1.101 이전은 모르는 이벤트가 있으면 settings.json 전체를 무시한다). 키트는 도구 호출마다 뜨는 PostToolUse 훅을 두지 않는다(claude-mem 플러그인의 캡처 훅은 별개). Codex 쪽 키트 훅은 캡처(hooks/codex_hook.py)와 SessionStart·UserPromptSubmit이다.
+키트가 거는 Claude Code 훅은 6종이다: SessionStart · UserPromptSubmit · PreToolUse(AskUserQuestion) · Stop · SubagentStart · PostToolUseFailure. PostToolUseFailure는 Claude Code 2.1.119 이상에서만 등록하므로 그보다 낮으면 5종이다(2.1.101 이전은 모르는 이벤트가 있으면 settings.json 전체를 무시한다). 키트는 도구 호출마다 뜨는 PostToolUse 훅을 두지 않는다(claude-mem 플러그인의 캡처 훅은 별개). 회상 게이트 세 이벤트(PreToolUse·Stop·SubagentStart)는 Claude Code 2.1.340 이상이고 회수 서버가 떠 있을 수 있는 설정이면 HTTP 훅으로, 아니면 명령 훅으로 건다(`installer/install.py`의 `gate_http_blocker`, 끄기 `SB_GATE_HTTP=0`). 판정 코드는 `recall_gate.decide()` 하나다. Codex 쪽 키트 훅은 캡처(hooks/codex_hook.py)와 SessionStart·UserPromptSubmit이다.
 
 야간 배치의 핵심 단계는 ko-index·automemory 둘이다. 이 둘이 실패할 때만 exit 1이고, 나머지(rules 포함)가 실패하면 status=partial, exit 0이다. pii는 마스킹 모듈이 있을 때만, consolidate는 `--with-consolidate`일 때만 돈다.
 
@@ -92,6 +92,7 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 | 한국어 의미 검색이 안 됨 | doctor `벡터 임베딩`, `Ollama` | Ollama 실행, 설치기 재실행(4단계가 bge-m3-ko 준비), `~/.chroma_env`에 `CHROMA_OPENAI_API_KEY=ollama` |
 | 벡터 동기화 멈춤(새 기록이 의미 검색에 안 잡힘) | doctor `chroma-mcp 기동` ❌(eval_type_backport ImportError), `sb health`의 chroma-pending·chroma-log | `./install.sh` 재실행(chroma-mcp 고정 도구 설치). 밀린 대기분은 원인을 없앤 뒤 claude-mem 워커가 다시 떠야 채워진다 |
 | 프롬프트별 회수가 자주 빈손 | doctor `회수 상주 서버`·`회수 훅 실동작`, `logs/recall.jsonl`의 실패 기록 | `sb recall '<아무 검색어>'`로 서버 기동 확인. 느린 PC면 `SB_RECALLD_TIMEOUT`(기본 5초)을 올린다. 질의는 프롬프트 앞 `SB_RECALL_QUERY_CHARS`(기본 700자)까지 보낸다 |
+| Stop 되돌림·서브에이전트 안내가 안 나옴 | doctor `Claude 게이트 훅(HTTP)`, `sb health`의 `gate-hook` | 회수 서버가 꺼져 있으면 새 세션이나 `sb recall`로 띄운다. '옛 코드로 떠 있어'면 `python bin/sb_recalld.py stop` 뒤 새 세션을 연다. 명령 훅으로 되돌리려면 `~/.claude/settings.json`의 `env`에 `SB_GATE_HTTP=0`을 넣고 설치기 재실행 |
 | 교정 감지 알림이 전혀 없음 | `index/correction_llm.json` 또는 `SB_CORRECTION_LLM_URL`·`SB_CORRECTION_MODEL` | 설정이 없으면 원래 꺼져 있다(정상). 켜는 법은 README "교정 감지" |
 | 세션 시작에 `🚨 기록이 쌓이지 않음` | `sb health --json`의 `capture`(발화 대비 새 관측)·`observer`·`capture-marker` | 관찰기 실패면 아래 '관측이 생성 안 됨', 캡처 중단 표식이면 '세션 기록이 안 쌓임(Claude)' |
 | 관측이 생성 안 됨 | `observer-health.json` 연속 실패 | provider 인증 확인(claude 로그인 / Gemini·OpenRouter 키), `CLAUDE_MEM_LLM_TIMEOUT_MS` 상향 |

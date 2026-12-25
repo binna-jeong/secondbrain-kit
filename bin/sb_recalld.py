@@ -11,6 +11,7 @@
     → 관련 결과 유지 98%, 무관 질문 주입률 100% → 30%
 
   GET /health                         {"ok":true,"max_id":…}
+  POST /hook/gate                     회상 게이트 훅(hooks/recall_gate.py)의 판정 — Claude Code 의 type:"http" 훅이 부른다
   GET /recall?q=…&project=…&limit=5   {"items":[…], "gate":{"matched","coverage","pass","judge_id","vectors","rerank"}}
       계측 필드(2026-11-17, 순서·주입에는 영향 없음): gate.judge_id = 판정에 쓴 문서 id(없으면 null),
       gate.vectors = on(벡터 결합 순서 사용) | off(벡터가 켜져 있으나 이번 응답엔 못 씀 → 키워드 순서) | none(하이브리드 꺼짐),
@@ -24,7 +25,9 @@ import concurrent.futures
 import json
 import os
 import re
+import select
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -40,7 +43,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sb_config  # noqa: E402
 
-PORT = int(os.environ.get('SB_RECALLD_PORT', '37791'))
+PORT = int(os.environ.get('SB_RECALLD_PORT', sb_config.RECALLD_PORT))
 DB = ''
 # 색인 동기화 최소 간격(초). 평소엔 새 기록만 색인·df에 더한다(1~2초).
 # 원장 전수 대조(ensure_current)와 df 전체 재계산은 기록 25만 건에서 합쳐 17초가 걸려 같은 프로세스의
@@ -630,6 +633,8 @@ class Engine:
         import sb_fts_ko
         self.ko = sb_fts_ko
         self.ko._tokenizer()
+        # 분석기를 만드는 동안(1.3초)과 첫 분석(2.3초)은 다른 스레드가 통째로 멈춘다(GIL). 그사이 온 게이트 훅에 답할 틈을 준다
+        time.sleep(0.05)
         self.nouns('형태소 분석기 준비')   # Kiwi 는 첫 분석 때 모델을 읽는다(약 3초) — 첫 회수가 떠안지 않게 기동 때 끝낸다
         self.lock = threading.Lock()
         self.last_sync = self.last_full = 0.0
@@ -988,12 +993,47 @@ def superseded_ids():
     return out
 
 
+GATE_BODY_MAX = 32 * 1024 * 1024   # 훅 본문에는 마지막 답변(last_assistant_message)·도구 입력이 통째로 온다 — 넉넉히
+
+
+def _gate_module():
+    """회상 게이트 판정(hooks/recall_gate.py). 못 읽으면 None — 회수 서버는 그대로 돈다."""
+    try:
+        hooks = str(Path(__file__).resolve().parent.parent / 'hooks')
+        if hooks not in sys.path:
+            sys.path.append(hooks)   # 맨 뒤 — bin 의 모듈을 가리지 않는다
+        import recall_gate
+        return recall_gate
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f'sb_recalld: gate hook unavailable: {type(exc).__name__}\n')
+        return None
+
+
+def _env_header(value):
+    """훅 설정 headers 의 '$변수' 가 치환된 값. 변수가 없으면 빈 값·헤더 없음·글자 그대로 중 무엇이 와도 '없음'으로 본다."""
+    value = (value or '').strip()
+    return '' if value.startswith('$') else value
+
+
+def _same_dir(a, b):
+    return os.path.normcase(os.path.realpath(os.path.expanduser(a))) == os.path.normcase(os.path.realpath(b))
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 128   # 기본 5 — 여러 세션의 훅이 한꺼번에 오면 연결이 거절돼 재시도로 0.5~1초씩 밀렸다
+    # 윈도우의 SO_REUSEADDR 는 이미 듣고 있는 포트에도 또 붙게 한다(2026-12-25 확인). 그래서 '포트를 먼저 잡은 쪽만 산다'가
+    # 통하지 않고 적재 중에 뜬 두 번째 서버(2GB)가 같은 포트를 나눠 가졌다. 맥·리눅스에서는 재기동 때 필요하다.
+    allow_reuse_address = os.name != 'nt'
+
+
 def serve(port, idle_hours):
     global DB
     DB = db_path()
     engine = None              # 포트를 먼저 잡고 나서 적재한다 — 이미 떠 있으면 Kiwi 적재 없이 바로 끝낸다
     started = time.time()
     state = {'last': started}
+    ready = threading.Event()  # 적재 끝. 게이트 훅(POST)만 기다리지 않고 답한다
+    gate = _gate_module()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):  # noqa: D401 — 조용히
@@ -1007,8 +1047,54 @@ def serve(port, idle_hours):
             self.end_headers()
             self.wfile.write(body)
 
+        def _abandoned(self):
+            """기다리는 동안 상대가 연결을 끊었나."""
+            try:
+                return bool(select.select([self.connection], [], [], 0)[0]) and not self.connection.recv(1, socket.MSG_PEEK)
+            except (OSError, ValueError):
+                return True
+
+        def do_POST(self):
+            """회상 게이트 HTTP 훅. 명령 훅과 같은 판정(recall_gate.respond)을 돌려준다. 할 말이 없거나 판정이 실패하면 {} —
+            명령 훅이 아무것도 안 쓰고 exit 0 하는 것과 같다. 응답에는 판정 문구만 나가고 대화기록 내용·예외 문구는 나가지 않는다.
+            브라우저가 남의 페이지에서 부르지 못하게: 전용 헤더가 있어야 하고(교차 출처면 사전 요청 OPTIONS 가 501 로 막힌다),
+            이름을 127.0.0.1 로 돌려 놓은 페이지는 같은 출처라 헤더를 붙일 수 있으니 Host 도 본다."""
+            host = (self.headers.get('Host') or '').rsplit(':', 1)[0].lower()
+            if urllib.parse.urlparse(self.path).path != sb_config.GATE_HOOK_PATH or gate is None:
+                return self._send(404, {'error': 'not found'})
+            if host not in ('127.0.0.1', 'localhost') or self.headers.get(sb_config.GATE_HOOK_HEADER) != '1':
+                return self._send(403, {'error': 'forbidden'})
+            size = self.headers.get('Content-Length') or ''
+            if not size.isdigit():
+                return self._send(411, {'error': 'length required'})
+            if int(size) > GATE_BODY_MAX:
+                return self._send(413, {'error': 'too large'})
+            state['last'] = time.time()   # 훅을 이 서버에 맡겼으니 훅이 오는 동안은 쓰는 중이다. 꺼지면 게이트가 조용히 빠진다
+            # 표식(.needs)은 명령 훅 sb_recall 이 세션의 폴더에 쓴다. 폴더가 이 서버와 다르면 엉뚱한 표식을 보고 판정하게 되므로
+            # 거절한다. 받은 경로는 견주기만 한다 — 헤더로 판정·정리 폴더를 바꿀 수 없다.
+            for name, mine in (('Home', str(sb_config.home())), ('Gate-Dir', sb_config.sb_path('logs', 'recall-gate'))):
+                theirs = _env_header(self.headers.get('X-SB-' + name))
+                if theirs and not _same_dir(theirs, mine):
+                    return self._send(409, {'error': 'different store'})
+            try:
+                self.connection.settimeout(10)   # 본문을 다 보내지 않는 상대에게 묶이지 않게
+                raw = self.rfile.read(int(size)).decode('utf-8', 'replace')
+            except OSError:
+                return None
+            out = None
+            try:
+                # 서버의 os.environ 은 서버를 띄운 세션의 것이라 넘기지 않는다 — 세션별 끄기는 헤더로만 받는다
+                out = gate.respond(raw, {'SB_STOP_GATE': _env_header(self.headers.get('X-SB-Stop-Gate')) or '1'})
+            except Exception as exc:  # noqa: BLE001 — 훅은 어떤 이유로도 작업을 막지 않는다
+                sys.stderr.write(f'sb_recalld: gate hook failed: {type(exc).__name__}\n')
+            return self._send(200, out or {})
+
         def do_GET(self):
             state['last'] = time.time()
+            if not ready.is_set():
+                ready.wait()
+                if self._abandoned():   # 적재 중에 포기한 요청이 쌓였다가 한꺼번에 검색 자리를 차지하지 않게
+                    return None
             url = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(url.query)
             if url.path == '/shutdown':   # 로컬 전용(127.0.0.1 바인드) — sb_recalld.py stop
@@ -1016,10 +1102,12 @@ def serve(port, idle_hours):
                 threading.Thread(target=httpd.shutdown, daemon=True).start()
                 return
             if url.path == '/health':
+                # gate_hook·home: 설치기·점검이 이 서버가 게이트 훅을 받을 수 있는지(옛 코드로 떠 있지 않은지) 본다
                 v, rr = getattr(engine, 'vectors', None), getattr(engine, 'reranker', None)
                 vec = v.health() if v else {'vectors': False, 'vectors_error': None,
                                             'vectors_age_s': None, 'vectors_next_retry_s': None}
-                return self._send(200, dict({'ok': True, 'pid': os.getpid(), 'db': DB, 'hybrid': HYBRID, 'started': started}, **vec,
+                return self._send(200, dict({'ok': True, 'pid': os.getpid(), 'db': DB, 'hybrid': HYBRID, 'started': started,
+                                             'gate_hook': gate is not None, 'home': str(sb_config.home())}, **vec,
                                             reranker=bool(rr and rr.model is not None), reranker_error=rr and rr.error,
                                             reranker_backend=rr and rr.backend,
                                             reranker_pair_ms=rr and rr.pair_s and round(rr.pair_s * 1000)))
@@ -1049,10 +1137,15 @@ def serve(port, idle_hours):
             return self._send(404, {'error': 'not found'})
 
     try:
-        httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+        httpd = Server(('127.0.0.1', port), Handler)
     except OSError:
         return 0   # 이미 떠 있음(포트 사용 중)
-    engine = Engine()          # 요청은 적재가 끝난 뒤부터 처리된다(serve_forever 전)
+    # 적재(수 초~수십 초) 동안에도 게이트 훅은 바로 답한다 — 연결만 받고 답이 없으면 훅이 제한 시간까지 매달린다.
+    # 나머지 요청은 ready 를 기다린다(적재 중에는 is_up() 이 False 인 예전 동작 그대로).
+    server = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server.start()
+    engine = Engine()
+    ready.set()
     run = Path(sb_config.sb_path('run'))
     run.mkdir(parents=True, exist_ok=True)
     (run / 'recalld.json').write_text(json.dumps({'pid': os.getpid(), 'port': port, 'started': time.time()}), encoding='utf-8')
@@ -1089,7 +1182,8 @@ def serve(port, idle_hours):
                 except Exception:  # noqa: BLE001
                     pass
     threading.Thread(target=reaper, daemon=True).start()
-    httpd.serve_forever()
+    while server.is_alive():   # 나눠 기다린다 — 윈도우에서 한 번에 join 하면 Ctrl+C 를 못 받는다
+        server.join(1)
     return 0
 
 

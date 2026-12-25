@@ -32,6 +32,12 @@ if IS_WINDOWS:
             pass
 
 
+# 상주 회수 서버 포트와, 그 서버가 대신 답하는 회상 게이트 HTTP 훅(sb_recalld·설치기·점검이 같이 쓴다)
+RECALLD_PORT = '37791'
+GATE_HOOK_PATH = '/hook/gate'
+GATE_HOOK_HEADER = 'X-SB-Gate'
+
+
 def home() -> Path:
     return Path(os.environ.get('SB_HOME') or '~/.secondbrain').expanduser()
 

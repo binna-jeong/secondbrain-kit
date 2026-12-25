@@ -40,6 +40,7 @@
   - [ ] Ollama bge-m3-ko(num_batch 8192), `~/.chroma_env`
   - [ ] **chroma-mcp 기동** — 워커와 같은 인자로 실제로 띄워 본 결과. ❌에 `eval_type_backport`가 보이면 pydantic 고정 도구가 빠진 것이다(설치기 재실행). 첫 실행은 내려받기로 오래 걸려 ⚠일 수 있다
   - [ ] Claude 훅 6종(SessionStart·UserPromptSubmit·PreToolUse(AskUserQuestion)·Stop·SubagentStart·PostToolUseFailure). PostToolUseFailure는 Claude Code 2.1.119 이상에서만 걸리므로 그보다 낮으면 `5종 등록`이 정상이다. 키트는 도구 호출마다 뜨는 PostToolUse 훅을 두지 않는다(claude-mem 플러그인의 캡처 훅은 별개). Claude claude-mem 플러그인도 확인 (Claude 쓰는 경우)
+  - [ ] `Claude 게이트 훅(HTTP)` — HTTP 훅으로 건 PC에만 나온다. ⚠(서버 꺼짐)은 새 세션을 열면 사라지고, ❌(옛 코드의 서버)는 `sb_recalld.py stop` 뒤 새 세션
   - [ ] **회수 훅 실동작** — 한국어 프롬프트를 실제로 넣어 주입이 나오는지(등록 여부만으론 부족: 윈도우 cp949에서 조용히 전부 빗나간 사례)
   - [ ] 윈도우: `sb 명령(Git Bash)` — Claude Code 의 Bash 도구는 `sb.cmd` 를 `sb` 로 못 부른다
   - [ ] Codex 훅, **Codex 훅 신뢰 N개**, Codex claude-mem 플러그인 훅 = 꺼짐 (Codex 쓰는 경우)
