@@ -135,6 +135,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 | claude-mem 캡처 중단 표식(`~/.claude-mem/CAPTURE_BROKEN`) 뒤로 새 관측 없음 | 워커를 못 띄워 기록이 멈췄다. 표식 뒤에 관측이 있으면 회복된 것이라 경고하지 않는다 |
 
 - 세션 시작 브리핑에 `⚠ 기록층 점검: …` 한 줄이 붙고(위 마지막 세 점검이 걸리면 `🚨 기록이 쌓이지 않음: …`으로 바뀌고 다른 경고는 괄호 안 뒤로 간다), 고칠 수 있으면 백그라운드로 `sb health --fix`가 돈다. 야간 배치 마지막 단계도 결과를 `~/.secondbrain/logs/health.json`에 남긴다.
+- 세션 시작을 붙잡지 않도록 훅은 금방 끝나는 점검(기록 멈춤 3종·야간 배치·색인 지연·훅 대기열·claude-mem 판)만 직접 한다. 프록시·메모리 동기화·벡터·결정·회수 서버 점검은 `health.json`의 직전 결과를 `(직전 점검 MM-DD HH:MM)`과 함께 보여 주고, 백그라운드로 새로 점검한다(10분에 한 번, 동시에 뜬 세션 중 하나만). 이 항목들의 새 문제는 점검이 끝난 뒤 시작하는 세션부터 보인다.
 - 벡터 미반영이 문턱 이상이고 서비스(워커·임베딩 서버)가 살아 있으면 `--fix`가 하루 1회 워커를 재시작해 백필한다(워커는 시작할 때만 백필한다). 재시작 전후 워커 pid가 바뀌어야 `vector-backfill:ok`, 그대로면 `noop`이다. 상태는 `$SB_HOME/logs/worker-restart.json`(날짜·결과).
 - `sb health`는 최근 7일 회수 활용(주입 수·빈 결과·확인 게이트 판정)도 보여 준다. 원자료는 `logs/recall.jsonl`, `logs/recall-gate.jsonl`.
 - `logs/recall.jsonl`에는 단계별 계측도 남는다(본문·제목·프롬프트 원문 없음). `trace`는 후보마다 `{id, st, sp, age, p, r, lx}` — `st`는 떨어진 단계(`gate_closed`·`own_session`·`fresh`·`enrich_failed`·`superseded`·`brief_title`·`cross_project`·`seen`·`max_items`·`injected`), `sp` 같은 프로젝트 여부, `age` 기록 나이(일), `p` 그 기록 자체의 문턱 통과, `r` 서버 순서, `lx` 키워드 순위. `skip`은 회수를 건너뛴 사유(`short`·`command`·`short_cmd`·`skip_prefix`·`automation`·`codex_automation`·`resubmit`·`lock_busy`·`worker_fallback`·`backend_failed`), `recalld`는 상주 서버가 답하지 못한 이유(`timeout`·`down`·`error`·`db`), `backend`는 후보를 준 백엔드다. `gate`에는 서버가 준 `judge_id`(판정 문서)·`vectors`(`on`·`off`·`none`)·`rerank`가 함께 들어간다. 건너뜀만 적힌 줄(`ids` 없음)은 `sb health`·`sb setup` 5단계가 주입 시도로 세지 않는다. 세션 시작 기록 `logs/injection.jsonl`에는 `l2_keys`(실은 채택 사실 키)·`l2_total`·`l1_ids`·`l1_total`·`l3_titles`·`l3_total`·`corrections`가 남는다. 끄기 `SB_RECALL_TRACE=0`.
@@ -220,6 +221,7 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | **기록층 감시** | | |
 | `SB_HEALTH` | `1` | `0`이면 세션 시작 때 기록층 점검을 하지 않는다 |
 | `SB_HEALTH_AUTOFIX` | `1` | `0`이면 점검만 하고 자동 복구는 띄우지 않는다 |
+| `SB_HEALTH_REFRESH_MIN` | `10` | 세션 시작 때 띄우는 백그라운드 점검의 최소 간격(분) |
 | `SB_WORKER_AUTOSTART`, `SB_OLLAMA_AUTOSTART`, `SB_PROXY_AUTOSTART` | `1` | `0`이면 복구 때 그 서비스(claude-mem 워커·Ollama·관찰기 프록시)를 띄우지 않는다 |
 | `SB_HEALTH_PENDING_WARN` | `200` | Chroma 대기분 경고 문턱(건) |
 | `SB_HEALTH_CHROMA_LOG_WARN` | `20` | 최근 6시간 Chroma 장애 로그 경고 문턱(줄) |

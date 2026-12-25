@@ -25,8 +25,9 @@
   recall-vectors  회수 서버가 벡터 없이 키워드로만 답하고 있는가(적재 실패·최근 회수 연속 off)
   capture·observer·capture-marker 가 걸리면 경고 줄이 '🚨 기록이 쌓이지 않음'으로 앞에 선다(판 경고 등에 묻히지 않게).
 
-결과는 SB_HOME/logs/health.json 에 남는다. 세션 시작 훅(session_context.py)이 경고 줄을 브리핑에 붙이고,
-고칠 수 있는 문제가 있으면 백그라운드로 `--fix` 를 띄운다. 끄기: SB_HEALTH=0 / 자동 복구만 끄기: SB_HEALTH_AUTOFIX=0.
+결과는 SB_HOME/logs/health.json 에 남는다. 세션 시작 훅(session_context.py)은 금방 끝나는 점검만 직접 하고, 나머지(DEFERRED_KEYS)는
+이 파일의 직전 결과를 경고 줄에 붙인 뒤 백그라운드로 `--fix --startup` 을 띄워 새로 점검한다(SB_HEALTH_REFRESH_MIN 분에 한 번).
+끄기: SB_HEALTH=0 / 자동 복구만 끄기: SB_HEALTH_AUTOFIX=0(점검은 돈다).
 """
 import argparse
 import json
@@ -63,6 +64,11 @@ CAPTURE_MIN_PROMPTS = int(os.environ.get('SB_HEALTH_CAPTURE_MIN_PROMPTS', '8'))
 CAPTURE_MIN_RATIO = float(os.environ.get('SB_HEALTH_CAPTURE_MIN_RATIO', '0.5'))
 OBSERVER_FAIL_WARN = int(os.environ.get('SB_HEALTH_OBSERVER_FAILS', '3'))
 CAPTURE_KEYS = ('capture', 'observer', 'capture-marker')
+# 세션 시작 훅이 직접 하지 않고 직전 점검 결과로 알리는 항목(서버 응답·긴 조회·자식 프로세스가 든다). 'worker' 는 일부러 없다 —
+# 세션 시작엔 워커가 막 뜨는 중일 수 있고, 바쁜 PC 에서는 살아 있어도 응답이 늦어 낡은 '꺼짐'이 오탐이 된다.
+DEFERRED_KEYS = ('observer-proxy', 'ollama', 'automemory', 'vector', 'decisions', 'recall', 'reranker', 'recall-vectors',
+                 'chroma-pending', 'chroma-log', 'chroma-owner')
+REFRESH_MIN = float(os.environ.get('SB_HEALTH_REFRESH_MIN', '10'))
 # 워커 로그 줄 형식: [YYYY-MM-DD HH:MM:SS.mmm] [LEVEL] [TAG   ] … — chroma·워커 태그의 경고·오류 줄만 센다.
 # 훅 줄([HOOK  ])에는 실행한 명령 문자열이 그대로 찍혀, 명령에 아래 문구가 들어 있으면 오탐이 난다.
 CHROMA_LOG_TAG = re.compile(r'^\[[^\]]+\] \[(?:WARN |ERROR)\] \[(?:CHROMA_MCP|CHROMA_SYNC|WORKER)\s*\]')
@@ -99,8 +105,8 @@ def _detached() -> Dict[str, Any]:
 
 # ---------------------------------------------------------------- 복구 동작
 
-def worker_up() -> bool:
-    return _get(sb_config.worker_base_url() + '/api/health') == 200
+def worker_up(timeout: float = 2.0) -> bool:
+    return _get(sb_config.worker_base_url() + '/api/health', timeout) == 200
 
 
 def plugin_root() -> Optional[Path]:
@@ -280,11 +286,16 @@ def proxy_up(url: str) -> bool:
     import socket
     from urllib.parse import urlparse
     u = urlparse(url)
-    try:
-        with socket.create_connection((u.hostname or '127.0.0.1', u.port or 80), timeout=1.5):
-            return True
-    except OSError:
-        return False
+    host = u.hostname or '127.0.0.1'
+    # 윈도우의 localhost 는 ::1 이 먼저다. 프록시가 127.0.0.1 에만 열려 있으면 ::1 이 제한 시간을 다 쓴 뒤에야 붙는다
+    # (2026-12-25 실측: localhost 1.5초, 127.0.0.1 1ms — 떠 있는 프록시를 볼 때마다 1.5초를 버렸다).
+    for h in (('127.0.0.1', '::1') if host == 'localhost' else (host,)):
+        try:
+            with socket.create_connection((h, u.port or 80), timeout=1.5):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def ensure_proxy(url: str, wait: float = 20.0) -> bool:
@@ -767,14 +778,15 @@ def kill_orphan_worker(pid: int) -> bool:
     return _proc_cmdline(pid) is None
 
 
-def run_checks(services: bool = True, worker: bool = True, recall: bool = True) -> Dict[str, Any]:
+def run_checks(services: bool = True, worker: bool = True, recall: bool = True, deep: bool = True) -> Dict[str, Any]:
     """worker=False: 세션 시작 훅용 — 그 시점엔 claude-mem 이 워커를 막 띄우는 중이라 '꺼짐'이 오탐이 되고,
-    같은 순간 복구가 워커를 또 띄우면 충돌한다. 워커는 claude-mem 자체 훅에 맡긴다."""
+    같은 순간 복구가 워커를 또 띄우면 충돌한다. 워커는 claude-mem 자체 훅에 맡긴다.
+    deep=False: 메모리 파일 훑기·벡터·미반영 결정·Chroma·활용 통계를 뺀다(세션 시작 훅은 직전 결과를 쓴다 — quick_checks)."""
     prev = load_last()
     out: Dict[str, Any] = {'checked_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}
     if services:
         if worker:
-            w = worker_up()
+            w = worker_up() or worker_up(8.0)   # 바쁜 PC 는 살아 있는 워커도 4~5초 만에 답한다 — 한 번 더 길게 본다
             out['worker'] = {'ok': w, 'msg': '' if w else 'claude-mem 워커 꺼짐', 'fix': None if w else 'worker'}
         px = observer_proxy()
         if px:
@@ -786,13 +798,15 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
             out['ollama'] = {'ok': o, 'msg': '' if o else 'Ollama 꺼짐(벡터 저장 중단)', 'fix': None if o else 'ollama'}
     out['claude-mem-version'] = check_claude_mem_version()
     out['nightly'] = check_nightly()
-    out['automemory'] = check_automemory()
+    if deep:
+        out['automemory'] = check_automemory()
     try:
         with closing(_ro(sb_config.claude_mem_db())) as db:
-            ids = [r[0] for r in db.execute('SELECT id FROM observations')]
-            out['vector'] = check_native_vector(db) if native_vectors() else check_vector(ids)
+            if deep:
+                out['vector'] = check_native_vector(db) if native_vectors() else \
+                    check_vector([r[0] for r in db.execute('SELECT id FROM observations')])
+                out['decisions'] = check_decisions(db)
             out['ko-index'] = check_ko(_max_obs(db))
-            out['decisions'] = check_decisions(db)
             out['capture'] = check_capture(db)
             out['capture-marker'] = check_capture_marker(db)
             if recall:
@@ -801,17 +815,35 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
         out['db'] = {'ok': False, 'msg': 'claude-mem DB 읽기 실패: {}'.format(e)[:120]}
     out['observer'] = check_observer()
     out['spool'] = check_spool(prev)
-    if not native_vectors():
+    if deep and not native_vectors():
         out['chroma-pending'] = check_chroma_pending()
         out['chroma-log'] = check_chroma_log()
         out['chroma-owner'] = check_chroma_owner()
     if services:
         out['reranker'] = check_reranker()
         out['recall-vectors'] = check_recall_vectors()
-    out['usage'] = recall_usage()
+    if deep:
+        out['usage'] = recall_usage()
     problems = [k for k, v in out.items() if isinstance(v, dict) and v.get('ok') is False]
     out['ok'] = not problems
     out['problems'] = problems
+    return out
+
+
+def quick_checks(last: Dict[str, Any]) -> Dict[str, Any]:
+    """세션 시작 훅용: 금방 끝나는 점검(기록 멈춤·야간 배치·색인 지연·대기열·판)은 지금 하고, 나머지는 직전 점검(health.json)의
+    실패를 점검 시각과 함께 싣는다. 2026-12-25 실측: 훅 본체 2.4초 중 2.2초가 전체 점검이었다."""
+    out = run_checks(services=False, worker=False, recall=False, deep=False)
+    checked = _parse_iso(last.get('checked_at'))
+    when = checked.astimezone().strftime(' %m-%d %H:%M') if checked else ''
+    keys = list(DEFERRED_KEYS)
+    if (out.get('spool') or {}).get('ok'):
+        keys.append('spool')   # 유실 건수는 직전 점검 대비로 센다 — 백그라운드 점검이 먼저 세어 버린 유실도 한 번은 알린다
+    for k in keys:
+        v = last.get(k)
+        if not isinstance(v, dict) or v.get('ok') is not False or not v.get('msg') or (k == 'spool' and not v.get('new_expired')):
+            continue
+        out[k] = {'ok': False, 'msg': '{} (직전 점검{})'.format(v['msg'], when), 'fix': v.get('fix')}
     return out
 
 
@@ -895,9 +927,17 @@ def load_last() -> Dict[str, Any]:
 def write(result: Dict[str, Any]) -> None:
     p = health_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix('.tmp')
+    tmp = p.with_name('{}.{}.tmp'.format(p.name, os.getpid()))   # 백그라운드 점검·야간 배치·CLI 가 겹쳐도 서로의 임시 파일을 덮지 않게
     tmp.write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding='utf-8')
-    os.replace(tmp, p)
+    for i in range(6):
+        try:
+            os.replace(tmp, p)
+            return
+        except PermissionError:   # 윈도우: 세션 시작 훅이 마침 읽는 중이면 교체가 거부된다
+            if i == 5:
+                tmp.unlink()
+                raise
+            time.sleep(0.1 * (i + 1))
 
 
 def warning_line(result: Dict[str, Any]) -> str:
@@ -911,12 +951,33 @@ def warning_line(result: Dict[str, Any]) -> str:
     return ('⚠ 기록층 점검: ' + ' · '.join(msgs) + ' — 상세 `sb health`') if msgs else ''
 
 
-def spawn_fix() -> None:
+def claim_refresh(last: Dict[str, Any]) -> bool:
+    """이번 세션이 백그라운드 점검을 띄울 차례인가. 직전 점검이나 직전에 띄운 때부터 REFRESH_MIN 분이 지났을 때만 True 이고,
+    세션 여럿이 한꺼번에 시작해도 하나만 True 다(터미널 복원으로 열 개 넘게 동시에 뜨는 PC 가 있다)."""
+    checked = _parse_iso(last.get('checked_at'))
+    if checked and 0 <= (datetime.now(timezone.utc) - checked).total_seconds() < REFRESH_MIN * 60:
+        return False
+    stamp = Path(sb_config.sb_path('logs', 'health-refresh.stamp'))
     try:
-        subprocess.Popen([sys.executable, str(BIN / 'sb_health.py'), '--fix', '--quiet', '--startup'],
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(stamp) + '.lock', 'a') as lk:
+            sb_lock.lock_with_timeout(lk, sb_lock.LOCK_EX, 0.5)
+            if stamp.exists() and 0 <= time.time() - stamp.stat().st_mtime < REFRESH_MIN * 60:
+                return False
+            stamp.write_text(datetime.now(timezone.utc).isoformat(timespec='seconds'), encoding='utf-8')
+            return True
+    except OSError:   # 잠금 시간 초과도 OSError — 다른 세션이 띄우는 중이다
+        return False
+
+
+def spawn_refresh(fix: bool = True) -> bool:
+    """전체 점검을 분리된 프로세스로 띄운다(fix=True 면 고칠 수 있는 것도 고친다). 결과는 health.json 에 남아 다음 세션이 읽는다."""
+    try:
+        subprocess.Popen([sys.executable, str(BIN / 'sb_health.py')] + (['--fix'] if fix else []) + ['--quiet', '--startup'],
                          cwd=str(BIN), **_detached())
+        return True
     except Exception:  # noqa: BLE001
-        pass
+        return False
 
 
 def main(argv=None) -> int:
@@ -927,7 +988,7 @@ def main(argv=None) -> int:
     ap.add_argument('--fix', action='store_true')
     ap.add_argument('--quiet', action='store_true')
     ap.add_argument('--startup', action='store_true',
-                    help='세션 시작 훅이 띄운 복구 — claude-mem 이 워커를 다 띄울 시간을 먼저 준다(동시 기동 충돌 방지)')
+                    help='세션 시작 훅이 띄운 점검·복구 — claude-mem 이 워커를 다 띄울 시간을 먼저 준다(동시 기동 충돌 방지)')
     a = ap.parse_args(argv)
     if a.action == 'ensure':
         px = observer_proxy()

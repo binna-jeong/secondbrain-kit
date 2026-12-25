@@ -201,23 +201,24 @@ def _quiet_seen_version(result: dict, raw: dict) -> None:
 
 
 def health_line(raw: dict) -> str:
-    """기록층 건강 점검 — 문제가 있으면 경고 한 줄, 고칠 수 있으면 백그라운드 자동 복구(sb_health --fix)."""
+    """기록층 건강 점검 — 문제가 있으면 경고 한 줄. 금방 끝나는 점검만 여기서 하고, 나머지는 직전 점검 결과를 읽은 뒤
+    백그라운드로 새로 점검·복구를 띄운다(sb_health --fix). 그래서 오래 걸리는 항목의 새 문제는 다음 세션부터 보인다."""
     if os.environ.get('SB_HEALTH', '1') == '0':
         return ''
     import sb_health
     import sb_config
-    # 훅은 읽기만 한다(health.json 은 --fix·CLI·야간 배치가 쓴다). 워커는 claude-mem 자체 훅이 지금 띄우는 중이라 빼고 본다.
-    # 회수 자가 시험도 세션 시작엔 서버가 막 뜨는 중이라 빼고, 직전 점검(야간 배치·CLI)의 결과가 실패면 그걸 알린다.
-    result = sb_health.run_checks(worker=False, recall=False)
+    # 훅은 health.json 을 읽기만 한다(백그라운드 점검·CLI·야간 배치가 쓴다).
+    last = sb_health.load_last()
+    result = sb_health.quick_checks(last)
     _quiet_seen_version(result, raw)
-    last = sb_health.load_last().get('recall') or {}
-    if last.get('ok') is False and last.get('msg'):
-        result['recall'] = {'ok': False, 'msg': last['msg'] + ' (직전 점검)', 'fix': last.get('fix')}
     line = sb_health.warning_line(result)
     fixable = any(isinstance(v, dict) and v.get('fix') for v in result.values())
     installed = Path(sb_config.sb_path('logs', 'nightly.log')).exists()   # 임시·테스트 SB_HOME 에서는 복구를 띄우지 않는다
-    if line and fixable and installed and os.environ.get('SB_HEALTH_AUTOFIX', '1') != '0':
-        sb_health.spawn_fix()
+    autofix = os.environ.get('SB_HEALTH_AUTOFIX', '1') != '0'
+    # 고칠 것이 보이면 어느 세션이든, 아니면 사람이 보는 세션만 새 점검을 띄운다(관찰기·claude -p 가 점검을 몰아 띄우지 않게).
+    # claim_refresh 는 차례를 차지하므로 맨 뒤에 본다.
+    if installed and ((fixable and autofix) or not exposure_skip_reason(raw)) and sb_health.claim_refresh(last) \
+            and sb_health.spawn_refresh(fix=autofix) and line and fixable and autofix:
         line += ' (자동 복구 시작)'
     return line
 
