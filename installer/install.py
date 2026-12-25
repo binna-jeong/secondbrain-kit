@@ -130,6 +130,32 @@ def write_json(path: Path, data: dict) -> None:
     os.replace(tmp, path)  # 원자적 교체 — 중간에 끊겨도 반쪽 JSON 이 남지 않는다
 
 
+def base_python() -> str:
+    """venv 의 python.exe(껍데기)가 다시 띄우는 진짜 파이썬. 없으면 ''. 경로는 pyvenv.cfg 의 home 철자 그대로 쓴다 — uv 가 관리하는
+    파이썬의 home 은 마이너 판 링크라서, 링크를 풀어 패치 판 폴더를 적으면 uv 가 파이썬을 올릴 때 venv 는 살고 훅만 죽는다.
+    스토어 파이썬(WindowsApps)은 앱 실행 별칭이라 셸 없이 띄울 수 있다고 볼 수 없어 쓰지 않는다."""
+    try:
+        m = re.search(r'^home\s*=\s*(.+?)\s*$', (VENV / 'pyvenv.cfg').read_text(encoding='utf-8'), re.M)
+    except (OSError, ValueError):
+        return ''
+    exe = Path(m.group(1)) / 'python.exe' if m else None
+    return str(exe) if exe and exe.is_file() and 'windowsapps' not in str(exe).lower() else ''
+
+
+def base_python_argv() -> list:
+    """키트 스크립트를 venv 껍데기 없이 띄우는 [실행 파일, 옵션…]. 기본 파이썬이 없거나 실제로 돌려 봐서 안 되면 [].
+      -S                site-packages 를 보지 않는다 — 기본 파이썬이나 사용자 폴더에 깔린 패키지가 섞이지 않게(venv 와 같은 격리)
+      -X sb_python=…    자식을 띄울 venv 파이썬(sb_config.python_exe). 키트 폴더를 옮긴 뒤의 옛 훅을 _is_ours 가 알아보는 표식이기도 하다"""
+    base = base_python()
+    argv = [base, '-S', '-X', 'sb_python=%s' % VPY]
+    try:   # 키트가 쓰는 표준 모듈까지 읽어 본다
+        ok = base and subprocess.run(argv + ['-c', 'import ctypes, sqlite3, ssl, urllib.request'], stdin=subprocess.DEVNULL,
+                                     capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    return argv if ok else []
+
+
 def py_cmd(script: str, *args: str) -> str:
     parts = ['"%s"' % posix(VPY), '"%s"' % posix(KIT / script)] + list(args)
     return ' '.join(parts)
@@ -643,39 +669,16 @@ CLAUDE_HOOK_ARGV = (('hooks/session_context.py', '--harness', 'claude'), ('hooks
                     ('hooks/recall_gate.py',))
 
 
-def base_python() -> str:
-    """venv 의 python.exe(껍데기)가 다시 띄우는 진짜 파이썬. 없으면 ''. 경로는 pyvenv.cfg 의 home 철자 그대로 쓴다 — uv 가 관리하는
-    파이썬의 home 은 마이너 판 링크라서, 링크를 풀어 패치 판 폴더를 적으면 uv 가 파이썬을 올릴 때 venv 는 살고 훅만 죽는다.
-    스토어 파이썬(WindowsApps)은 앱 실행 별칭이라 셸 없이 띄울 수 있다고 볼 수 없어 쓰지 않는다."""
-    try:
-        m = re.search(r'^home\s*=\s*(.+?)\s*$', (VENV / 'pyvenv.cfg').read_text(encoding='utf-8'), re.M)
-    except (OSError, ValueError):
-        return ''
-    exe = Path(m.group(1)) / 'python.exe' if m else None
-    return str(exe) if exe and exe.is_file() and 'windowsapps' not in str(exe).lower() else ''
-
-
 def exec_hook_python(cur: dict, version: tuple) -> list:
     """exec 형식 훅의 [실행 파일, 파이썬 옵션…]. []면 지금까지의 셸 문자열로 둔다.
     윈도우의 셸 문자열은 이벤트마다 프로세스 4개를 만든다(bash 껍데기 → bash → venv 껍데기 → 파이썬). 셸과 껍데기를 빼면 1개다.
     맥·리눅스는 그대로 둔다: venv 파이썬이 링크라 껍데기가 없고 sh 는 몇 ms 이며, Stop 은 파이썬을 안 띄우는 stop_gate_cmd 가 더 빠르다.
-      -S                site-packages 를 보지 않는다 — 기본 파이썬이나 사용자 폴더에 깔린 패키지가 훅에 섞이지 않게(venv 와 같은 격리)
-      -X sb_python=…    자식을 띄울 venv 파이썬(sb_config.python_exe). 키트 폴더를 옮긴 뒤의 옛 항목을 _is_ours 가 알아보는 표식이기도 하다
     command 는 역슬래시 경로로 둔다. args 를 모르는 옛 판이 이 설정을 읽어도 bash 가 역슬래시를 지워 '없는 명령'(127)으로 바로 끝난다.
     / 로 적으면 파이썬이 떠서 훅 입력(JSON)을 프로그램으로 읽는다."""
     off = (cur.get('env') or {}).get('SB_HOOK_EXEC', os.environ.get('SB_HOOK_EXEC', '1'))
     if not IS_WIN or str(off) == '0' or version < MIN_CLAUDE_FOR_EXEC_HOOK or not VPY.exists():
         return []
-    base = base_python()
-    if base:
-        argv = [base, '-S', '-X', 'sb_python=%s' % VPY]
-        try:   # 훅이 쓰는 표준 모듈까지 실제로 읽어 본다
-            if subprocess.run(argv + ['-c', 'import ctypes, sqlite3, ssl, urllib.request'], stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=60).returncode == 0:
-                return argv
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return [str(VPY)]
+    return base_python_argv() or [str(VPY)]
 
 
 def _use_exec_form(hooks: dict, python: list) -> None:

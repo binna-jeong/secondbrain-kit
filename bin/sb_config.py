@@ -18,8 +18,8 @@ from pathlib import Path
 
 IS_WINDOWS = os.name == 'nt'
 
-# 윈도우의 Claude 훅은 venv 의 python.exe(진짜 파이썬을 한 번 더 띄우는 껍데기)를 거치지 않고 기본 파이썬으로 바로 뜬다. 그때 명령에
-# -X sb_python=<venv 파이썬> 이 붙는다(설치기 exec_hook_python). 기본 파이썬은 venv 의 패키지를 모르므로 맨 뒤에 붙여, 선택 패키지
+# 윈도우에서는 venv 의 python.exe(진짜 파이썬을 한 번 더 띄우는 껍데기)를 거치지 않고 기본 파이썬으로 키트를 바로 띄울 수 있다. 그때 명령에
+# -X sb_python=<venv 파이썬> 이 붙는다(설치기 base_python_argv). 기본 파이썬은 venv 의 패키지를 모르므로 맨 뒤에 붙여, 선택 패키지
 # (SB_BRIEFING_SELECT=relevance 의 kiwipiepy 등)가 안 보여 결과가 달라지는 일이 없게 한다. 앞은 표준 라이브러리 그대로다.
 _VENV_PYTHON = getattr(sys, '_xoptions', {}).get('sb_python')
 if not isinstance(_VENV_PYTHON, str):
@@ -115,7 +115,7 @@ def llm_model() -> str:
 
 
 def python_exe() -> str:
-    """키트 스크립트를 자식으로 띄울 파이썬(venv). 훅이 닿는 코드는 sys.executable 을 바로 쓰지 않는다 — 기본 파이썬으로 뜬 훅에서는
+    """키트 스크립트를 자식으로 띄울 파이썬(venv). 훅이 닿는 코드는 sys.executable 을 바로 쓰지 않는다 — 기본 파이썬으로 뜬 프로세스에서는
     그것이 venv 가 아니라서, 형태소 분석기·numpy 없는 회수 서버가 떠 포트를 차지한다."""
     return _VENV_PYTHON or sys.executable
 
