@@ -211,6 +211,18 @@ class UntrustedLedgerTests(Ledger):
         self.check("INSERT INTO observations_fts(observations_fts, rank) VALUES('automerge', 0)")
 
 
+class ChangedPagesTableTests(Ledger):
+    """claude-mem 이 관측 쓰기 횟수 표의 모양을 바꿔도 색인과 검색은 실패하지 않는다 — 지문만 꺼지고 늘 대조한다."""
+
+    def test_renamed_columns_fall_back_to_comparing(self):
+        self.db.execute('CREATE TABLE search_index_pages(source TEXT, page INTEGER, revision INTEGER)')
+        self.insert(6, '포도 6')
+        for call in (ko.ensure_current, ko.build):
+            result, rows = self.compared(call)
+            self.assertEqual((result['mark'], rows), ('none', 6))
+        self.assertEqual([row[0] for row in ko.search_ko('포도', 5)], [6])
+
+
 class IndexSideTests(Ledger):
     def mark(self):
         with contextlib.closing(sqlite3.connect(self.index)) as db:

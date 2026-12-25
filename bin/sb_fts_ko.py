@@ -180,8 +180,11 @@ def _ledger_mark(src: sqlite3.Connection) -> Optional[str]:
     if 'search_index_pages' in sql:
         queries.append("SELECT sum(documents) FROM search_index_pages WHERE kind = 'observation'")
     digest = hashlib.sha256()
-    for query in queries:
-        digest.update(repr((query, [tuple(row) for row in src.execute(query)])).encode())
+    try:
+        for query in queries:
+            digest.update(repr((query, [tuple(row) for row in src.execute(query)])).encode())
+    except sqlite3.OperationalError:   # claude-mem 이 search_index_pages 의 열을 바꾼 판 — 색인을 실패시키지 않고 늘 대조한다
+        return None
     return digest.hexdigest()
 
 
