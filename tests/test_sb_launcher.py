@@ -109,6 +109,21 @@ class WindowsLauncherTest(LauncherTest):
             r = self.run_in(shell)
             self.assertEqual(r.returncode, 7, (shell, r.stderr))
 
+    @unittest.skipUnless(git_bash(), 'Git Bash 없음')
+    def test_korean_paths_in_git_bash(self):
+        """윈도우 사용자 폴더 이름이 한글이면 venv·키트 경로에 한글이 든다. 껍데기를 거친 것과 같고, 껍데기 없이 떠야 한다"""
+        venv = self.root / '한글 폴더' / 'v'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(venv)], check=True, capture_output=True, timeout=120)
+        self.inst.VPY, self.inst.KIT = venv / 'Scripts' / 'python.exe', self.root / '한글 키트'
+        shutil.copytree(self.kit, self.inst.KIT)
+        self.write(direct=False)
+        old = self.run_in('bash')
+        self.write(direct=True)
+        self.assertEqual(json.loads(old.stdout)[0], str(self.inst.VPY))
+        self.assertEqual(self.run_in('bash').stdout, old.stdout)
+        self.inst.VPY.write_bytes(b'not a program')
+        self.assertEqual(self.run_in('bash').returncode, 7)
+
     def test_goes_to_the_venv_when_base_python_is_gone_or_unknown(self):
         """home 이 가리키는 파이썬이 없거나 home 을 못 읽으면 지금까지와 같은 길로 간다(그 결과까지 같다)"""
         cfg = self.venv / 'pyvenv.cfg'
@@ -144,7 +159,6 @@ class WindowsLauncherTest(LauncherTest):
 
     def test_doctor_reports_old_launchers_only(self):
         doctor = load('sbkit_doctor_launcher', 'doctor.py')
-        doctor.install.VPY = self.inst.VPY
         home = self.root / 'sbhome'
         (home / 'bin').mkdir(parents=True)
         for direct in (True, False):

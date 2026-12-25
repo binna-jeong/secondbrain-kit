@@ -604,8 +604,8 @@ def check_sb():
     if IS_WIN:   # Claude Code 의 Bash 도구(Git Bash)는 sb.cmd 를 `sb` 로 못 부른다
         sh = sb_config.home() / 'bin' / 'sb'
         rec('✅' if sh.is_file() else '❌', 'sb 명령(Git Bash)', str(sh) if sh.is_file() else '없음 — install 재실행')
-        old = [p for p in _old_sb_launchers(found) if install.venv_without_shim()]
-        if old:
+        old = _old_sb_launchers(found)
+        if old and install.venv_without_shim():
             rec('⚠', 'sb 실행 방식', '%s: 옛 실행 파일(동작은 같고 부를 때마다 프로세스를 더 띄운다) — install 재실행. %s 밖의 것은 손으로 둔 사본이라 재설치로 안 바뀐다(지우거나 새것으로 덮어쓴다)'
                 % (', '.join(old), sh.parent))
 
