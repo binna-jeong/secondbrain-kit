@@ -8,7 +8,8 @@
   sb relabel --ids-file ids.json --to secondbrain-kit [--dry-run]
   sb relabel --undo <journal.json>
 
-- 옮기기 전 DB 를 SQLite backup API 로 복사하고, 되돌리기용 journal(id→원래 project)을 남긴다.
+- 옮기기 전에 되돌리기용 journal(id→원래 project)을 남긴다. --undo 는 이것만 쓴다.
+- DB 전체 사본은 SB_RELABEL_BACKUP_HOURS(기본 24)시간에 한 번만 뜨고, 그 안에서는 있는 사본을 다시 쓴다(0 이면 매번).
 - 한국어 색인(ko_fts)의 project 열도 맞춘다. Chroma 메타데이터는 워커가 쓰는 중이라 건드리지 않는다
   (sb_recalld/형태소 회수는 SQLite·ko 색인만 쓴다).
 """
@@ -50,19 +51,85 @@ def apply(mapping, dry_run=False, note=''):
         print('대상 %d건 중 변경 %d건 (없는 id %d)' % (len(mapping), len(changes), len(set(mapping) - set(before))))
         if dry_run or not changes:
             return None
-        backup = db.with_name('%s.bak-%s-relabel%s' % (db.stem, stamp, db.suffix))
-        with closing(sqlite3.connect(str(backup))) as dst:
-            con.backup(dst)
-        journal = logs / ('relabel-%s.json' % stamp)
-        journal.write_text(json.dumps({'note': note, 'backup': str(backup),
-                                       'changes': {str(i): {'from': a, 'to': b} for i, (a, b) in changes.items()}},
-                                      ensure_ascii=False, indent=1), encoding='utf-8')
+        backup = _recent_backup(db, logs) or _new_backup(con, db, stamp)
+        journal = _write_journal(logs, stamp, {'note': note, 'backup': str(backup),
+                                               'changes': {str(i): {'from': a, 'to': b} for i, (a, b) in changes.items()}})
         with con:
             con.executemany('UPDATE observations SET project=? WHERE id=?', [(b, i) for i, (a, b) in changes.items()])
     _sync_ko({i: b for i, (a, b) in changes.items()})
-    prune_backups(db)
+    prune_backups(db, using=backup)
     print('완료. 백업 %s · journal %s' % (backup, journal))
     return journal
+
+
+def _backup_hours():
+    try:
+        return float(os.environ.get('SB_RELABEL_BACKUP_HOURS') or 24)
+    except ValueError:
+        return 24.0
+
+
+def _recent_backup(db, logs):
+    """다시 써도 되는 가장 최근 재분류 사본. 없으면 None.
+
+    왜: 자동 분리가 매시간 돌아 1행을 옮길 때도 DB 전체(실사용 약 400MB·4초)를 복사했고, 보존 5개가 모두 같은 날 사본이 됐다.
+    - 다 쓴 사본인지는 같은 시각의 journal 로 안다. journal 은 사본이 끝난 뒤에만 쓴다. 예전 키트는 처음부터 최종 이름으로 떠서,
+      도중에 죽으면 반쪽 파일이 같은 이름으로 남는다.
+    - 나이는 이름의 시각과 수정 시각이 둘 다 정해진 시간 안일 때만 인정한다. 이름의 시각은 시간대를 옮기면, 수정 시각은 파일을
+      복사하면 틀어진다. 시계가 뒤로 가서 미래로 보이는 사본도 쓰지 않는다. 의심스러우면 새로 뜬다."""
+    limit, now, best = _backup_hours() * 3600, time.time(), None
+    for p in db.parent.glob('%s.bak-*-relabel%s' % (db.stem, db.suffix)):
+        stamp = p.name[len(db.stem) + len('.bak-'):-len('-relabel' + db.suffix)]
+        try:
+            made = time.mktime(time.strptime(stamp, '%Y%m%d-%H%M%S'))
+            if all(0 <= now - t < limit for t in (made, p.stat().st_mtime)) and (logs / ('relabel-%s.json' % stamp)).is_file():
+                best = max(best or (made, p), (made, p))
+        except (OSError, ValueError, OverflowError):
+            continue
+    if best is None:
+        return None
+    print('DB 사본은 새로 뜨지 않고 %.1f시간 전 것을 쓴다(SB_RELABEL_BACKUP_HOURS)' % ((now - best[0]) / 3600))
+    return best[1]
+
+
+def _new_backup(con, db, stamp):
+    """임시 이름으로 뜨고 다 되면 이름을 바꾼다 — 도중에 죽은 반쪽 사본이 온전한 사본처럼 남아 다시 쓰이거나 보존 개수를 차지하지 않게.
+    임시 이름은 '…-relabel.db.tmp-<pid>' 라 보존·재사용 대상('…-relabel.db')에는 안 걸리고 doctor 의 백업 크기 합계에는 잡힌다."""
+    from sb_store import _replace   # 윈도우: 보안 프로그램이 새 파일을 잠깐 열고 있으면 이름 바꾸기가 거부된다 — 짧게 재시도
+    backup = db.with_name('%s.bak-%s-relabel%s' % (db.stem, stamp, db.suffix))
+    for p in db.parent.glob('%s.bak-*-relabel%s.tmp-*' % (db.stem, db.suffix)):   # 죽은 실행이 남긴 임시 파일(-journal 포함)
+        try:
+            if abs(time.time() - p.stat().st_mtime) > 3600:   # 지금 뜨고 있는 다른 실행의 것은 두고
+                p.unlink()
+        except OSError:
+            pass
+    partial = backup.with_name('%s.tmp-%d' % (backup.name, os.getpid()))
+    try:
+        with closing(sqlite3.connect(str(partial))) as dst:
+            con.backup(dst)
+        _replace(str(partial), str(backup))
+    except BaseException:   # 디스크 부족·이름 바꾸기 실패: 원장을 고치기 전에 멈춘다
+        try:
+            partial.unlink()
+        except OSError:
+            pass
+        raise
+    return backup
+
+
+def _write_journal(logs, stamp, record):
+    """되돌리기의 근거라 덮어쓰지 않는다. 사본을 다시 쓰면 한 번이 1초도 안 걸려 같은 초에 두 번 돌 수 있다."""
+    text, n = json.dumps(record, ensure_ascii=False, indent=1), 1
+    while True:
+        journal = logs / ('relabel-%s%s.json' % (stamp, '' if n == 1 else '-%d' % n))
+        try:
+            with journal.open('x', encoding='utf-8') as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())   # 원장을 고친 뒤 전원이 꺼져도 되돌릴 기록은 남게
+            return journal
+        except FileExistsError:
+            n += 1
 
 
 def _sync_ko(new_projects):
@@ -100,13 +167,14 @@ ENV_PATTERN = (r'\bsb (search|recall|timeline|save|relabel|state|loops)|sb_recal
 RELABEL_KEEP = int(os.environ.get('SB_RELABEL_KEEP', '5'))   # 재분류 DB 백업 보존 개수
 
 
-def prune_backups(db: Path, keep: int = None) -> int:
+def prune_backups(db: Path, keep: int = None, using: Path = None) -> int:
     """재분류 백업(<db>.bak-*-relabel.db)을 최신 keep 개만 남긴다. 자동 분리가 매시간 돌면 DB 전체 사본이
-    시간당 하나씩 쌓인다(실사용 10일에 31개·약 290MB). 반환: 지운 수."""
+    시간당 하나씩 쌓인다(실사용 10일에 31개·약 290MB). using(방금 journal 에 적은 사본)은 수정 시각이 더 새로운
+    파일이 있어도 남긴다. 반환: 지운 수."""
     keep = RELABEL_KEEP if keep is None else keep
     if keep <= 0:
         return 0
-    olds = sorted(db.parent.glob('%s.bak-*-relabel%s' % (db.stem, db.suffix)), key=lambda p: p.stat().st_mtime, reverse=True)
+    olds = sorted(db.parent.glob('%s.bak-*-relabel%s' % (db.stem, db.suffix)), key=lambda p: (p == using, p.stat().st_mtime), reverse=True)
     removed = 0
     for p in olds[keep:]:
         try:
