@@ -93,13 +93,14 @@ def claude_mem_project(session_id: str, cwd: str) -> str:
             return str(row[0])
     except Exception:
         pass
+    git = sb_config.git_exe()
     try:
         top = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            [git, "-C", cwd, "rev-parse", "--show-toplevel"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, timeout=1, check=True).stdout.strip()
         common = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--git-common-dir"],
+            [git, "-C", cwd, "rev-parse", "--git-common-dir"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, timeout=1, check=True).stdout.strip()
         common = os.path.realpath(os.path.abspath(os.path.join(cwd, common)))
@@ -934,7 +935,7 @@ def spawn_correction_check(sid: str, prompt: str, cwd: str) -> None:
     script = str(Path(__file__).resolve().parent / "sb_correction.py")
     try:
         flags = {"start_new_session": True} if os.name != "nt" else {"creationflags": 0x00000200 | 0x08000000}   # NEW_GROUP | NO_WINDOW — DETACHED 는 창이 뜬다
-        p = subprocess.Popen([sys.executable, script], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        p = subprocess.Popen([sb_config.python_exe(), script], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, **flags)
         if p.stdin:
             p.stdin.write(json.dumps({"sid": sid, "prompt": prompt[:800], "cwd": cwd}, ensure_ascii=False).encode("utf-8"))

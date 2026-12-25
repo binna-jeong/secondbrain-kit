@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
+import sb_config  # noqa: E402
 import sb_recalld  # noqa: E402
 import sb_scope  # noqa: E402
 
@@ -95,7 +96,7 @@ def mode(name: str, scope: str) -> Optional[List[Dict[str, Any]]]:
     """sb_search --mode 결과 items. 실패면 None(빈 결과 [] 와 구분, 아직 안 만든 층은 []).
     같은 파이썬으로 따로 띄운다 — 상태층 DB 잠금 등으로 멈춰도 시간 제한으로 끊고 나머지 층은 낸다."""
     try:
-        proc = subprocess.run([sys.executable, str(BIN / 'sb_search.py'), '--mode', name, '--scope', scope, '--json'],
+        proc = subprocess.run([sb_config.python_exe(), str(BIN / 'sb_search.py'), '--mode', name, '--scope', scope, '--json'],
                               capture_output=True, encoding='utf-8', errors='replace', timeout=20,
                               env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
         envelope = json.loads(proc.stdout)

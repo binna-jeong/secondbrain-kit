@@ -46,7 +46,7 @@ class Stage(NamedTuple):
 
 
 def build_stages(with_consolidate: bool = False) -> List[Stage]:
-    py = sys.executable
+    py = sb_config.python_exe()
     stages = [
         Stage('ko-index', [py, str(BIN / 'sb_fts_ko.py'), 'build'], 900),
         # 1800초: 자동 메모리 조각 분할이 켜진 첫 동기화는 긴 파일을 한꺼번에 다시 저장한다(기록이 많은 PC에서 저장 1,809건,
