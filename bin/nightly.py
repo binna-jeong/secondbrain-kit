@@ -4,7 +4,7 @@
 Stages, in order, each under an sb_run deadline:
   pii         sb_pii_sweep.py --chroma (pii_mask.py 있을 때, 끄기 SB_NIGHTLY_PII=0)  900s
   preflight   sb_health.py ensure — claude-mem 워커·Ollama 기동      180s
-  ko-index    sb_fts_ko.py build                                   900s  core
+  ko-index    sb_fts_ko.py build --verify (전수 대조)               900s  core
   automemory  sync_automemory.py --json                           1800s  core
   rules       sb_rules.py --json — feedback 메모리 → rules/<scope>.md  300s
   snapshot    sb_search.py warmup --global --limit 1 --fresh       600s
@@ -48,7 +48,8 @@ class Stage(NamedTuple):
 def build_stages(with_consolidate: bool = False) -> List[Stage]:
     py = sys.executable
     stages = [
-        Stage('ko-index', [py, str(BIN / 'sb_fts_ko.py'), 'build'], 900),
+        # --verify: 매시간 build 는 원장 지문이 같으면 대조를 건너뛴다. 지문이 놓친 것이 있으면 여기서 고치고 로그에 남는다.
+        Stage('ko-index', [py, str(BIN / 'sb_fts_ko.py'), 'build', '--verify'], 900),
         # 1800초: 자동 메모리 조각 분할이 켜진 첫 동기화는 긴 파일을 한꺼번에 다시 저장한다(기록이 많은 PC에서 저장 1,809건,
         # 저장 1건 약 0.28초로 약 8분). 600초로는 여유가 1분 남짓이라 기록이 더 많은 PC는 그날 failed 가 된다.
         Stage('automemory', [py, str(BIN / 'sync_automemory.py'), '--json'], 1800),

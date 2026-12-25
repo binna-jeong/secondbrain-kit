@@ -685,7 +685,7 @@ class Engine:
                     if force or time.time() - self.last_full >= FULL_SYNC_EVERY:
                         mode = 'full'
                         self.last_full = time.time()   # 실패해도 다음 전체 검사는 한 주기 뒤(17초짜리를 2분마다 되풀이하지 않게)
-                        self.ko.ensure_current()
+                        self.ko.ensure_current(verify=True)   # 원장 지문을 믿지 않고 모든 행을 대조한다
                         self._load_df()
                     else:
                         result = self.ko.append_new()
@@ -1038,7 +1038,7 @@ def serve(port, idle_hours):
                     q, projects = (qs.get('q') or [''])[0], qs.get('project') or None
                     limit = max(1, min(1000, int((qs.get('limit') or ['20'])[0])))
                     if url.path == '/keywords':
-                        engine.ko.ensure_current()   # sb search 는 방금 저장·수정한 기록도 보여야 한다(직접 읽을 때와 같은 계약)
+                        engine.ko.ensure_current()   # sb search 는 방금 저장·수정한 기록도 보여야 한다(직접 읽을 때와 같은 계약). 원장 지문이 같으면 바로 끝난다
                         return self._send(200, {'items': engine.ko.search_ko(q, limit, projects=projects)})
                     v = getattr(engine, 'vectors', None)
                     if not v or getattr(v, 'source', None) != 'claude-mem':
