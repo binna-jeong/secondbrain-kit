@@ -604,6 +604,24 @@ def check_sb():
     if IS_WIN:   # Claude Code 의 Bash 도구(Git Bash)는 sb.cmd 를 `sb` 로 못 부른다
         sh = sb_config.home() / 'bin' / 'sb'
         rec('✅' if sh.is_file() else '❌', 'sb 명령(Git Bash)', str(sh) if sh.is_file() else '없음 — install 재실행')
+        old = [p for p in _old_sb_launchers(found) if install.venv_without_shim()]
+        if old:
+            rec('⚠', 'sb 실행 방식', '%s: 옛 실행 파일(동작은 같고 부를 때마다 프로세스를 더 띄운다) — install 재실행. %s 밖의 것은 손으로 둔 사본이라 재설치로 안 바뀐다(지우거나 새것으로 덮어쓴다)'
+                % (', '.join(old), sh.parent))
+
+
+def _old_sb_launchers(found) -> list:
+    """키트의 sb 실행 파일 중 venv 껍데기를 거치는 옛것. PATH 에서 먼저 잡히는 것(손으로 둔 사본일 수 있다)과 설치기가 둔 것을 본다."""
+    out = []
+    for d in dict.fromkeys(p for p in (found and Path(found).parent, sb_config.home() / 'bin') if p):
+        for name in ('sb', 'sb.cmd'):
+            try:
+                text = (d / name).read_text(encoding='utf-8', errors='replace')
+            except OSError:
+                continue
+            if 'sb.py' in text and '__PYVENV_LAUNCHER__' not in text:
+                out.append(str(d / name))
+    return out
 
 
 # 점검 순서 — sb setup 1단계(bin/sb_setup.py)도 이 목록을 그대로 돌린다
