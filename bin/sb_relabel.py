@@ -71,16 +71,34 @@ def _sync_ko(new_projects):
         return
     try:
         import sb_fts_ko
+        ledger = sb_fts_ko._source_path()
+        with closing(sqlite3.connect(ledger.as_uri() + '?mode=ro', uri=True)) as src:   # 원장은 이미 새 project 로 바뀐 뒤다
+            src.row_factory = sqlite3.Row
+            query = 'SELECT %s FROM observations WHERE id=?' % sb_fts_ko._COLUMNS
+            sources = {i: src.execute(query, (i,)).fetchone() for i in new_projects}
         with closing(sb_fts_ko.open_index(create=True)) as conn, conn:   # create=False 는 읽기 전용
+            conn.execute('BEGIN IMMEDIATE')   # 읽은 본문을 다시 넣기 전에 다른 색인 작업이 끼어들지 못하게 먼저 잠근다
             for i, p in new_projects.items():
+                doc = conn.execute('SELECT project, content_hash FROM ko_docs WHERE obs_id=?', (i,)).fetchone()
                 conn.execute('UPDATE ko_docs SET project=? WHERE obs_id=?', (p, i))
-                row = conn.execute('SELECT body FROM ko_fts WHERE obs_id=?', (i,)).fetchone()
+                # obs_id 는 fts5 UNINDEXED 열이라 조건으로 쓰면 행마다 색인 전체를 훑는다. 색인은 늘 rowid = obs_id 로 넣는다(sb_fts_ko._write)
+                row = conn.execute('SELECT body FROM ko_fts WHERE rowid=?', (i,)).fetchone()
                 if row is None:
                     continue
-                conn.execute('DELETE FROM ko_fts WHERE obs_id=?', (i,))
+                conn.execute('DELETE FROM ko_fts WHERE rowid=?', (i,))
                 conn.execute('INSERT INTO ko_fts(rowid, obs_id, project, body) VALUES (?,?,?,?)', (i, i, p, row[0]))
+                # content_hash 에는 project 도 들어 있어, 그대로 두면 다음 매시간 색인이 본문이 같은 행을 형태소 분석부터 다시 한다.
+                # 옮기기 직전 해시가 옛 상태와 맞을 때만 바꾼다 — 본문도 바뀐 행은 다음 색인이 다시 만들어야 한다
+                if doc and sources[i] and doc[1] == _digest_with(sources[i], doc[0]):
+                    conn.execute('UPDATE ko_docs SET content_hash=? WHERE obs_id=?', (_digest_with(sources[i], p), i))
     except Exception as exc:  # noqa: BLE001
         print('ko 색인 갱신 실패(다음 전체 재색인 때 맞춰짐): %s' % exc, file=sys.stderr)
+
+
+def _digest_with(row, project):
+    """원장 행의 project 만 바꿔 넣었을 때의 색인 해시(sb_fts_ko._digest 와 같은 형식)."""
+    import sb_fts_ko
+    return sb_fts_ko._digest([project if key == 'project' else row[key] for key in row.keys()])
 
 
 # 도구·환경 작업 기록 판별(자동 분리용). 2026-09-27 LLM 판정 251건 대비 정밀도 1.00 · 재현율 0.83 —
