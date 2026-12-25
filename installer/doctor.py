@@ -236,7 +236,8 @@ def _has_kit_hook(path: Path, event: str) -> bool:
     except (OSError, ValueError):
         return False
     kit = str(KIT).replace('\\', '/')
-    return any(kit in str(h.get('command', '')).replace('\\', '/') for g in hooks.get(event, []) for h in g.get('hooks', []))
+    return any(kit in str(h.get('command', '')).replace('\\', '/') or install._is_our_gate_url(h)
+               for g in hooks.get(event, []) for h in g.get('hooks', []))
 
 
 # 이벤트별 키트 훅 스크립트 — 설치기 claude_hooks() 와 같은 구성
@@ -289,6 +290,20 @@ def check_recall_smoke():
     rec('✅' if ok else '❌', '회수 훅 실동작', '한국어 프롬프트 → 회수 주입 정상' if ok else '한국어 프롬프트에 주입 없음(인코딩 확인)')
 
 
+def check_gate_hook(path: Path):
+    """회상 게이트를 HTTP 훅으로 건 PC: 서버가 그 훅을 받을 수 있는가. 못 받으면 훅은 오류 없이 빠지므로 여기서 드러낸다."""
+    import sb_health
+    g = sb_health.check_gate_hook(path)
+    if g.get('skipped') == 'command hook':
+        return None
+    if g.get('skipped'):
+        return rec('⚠', 'Claude 게이트 훅(HTTP)', '회수 서버가 꺼져 있거나 적재 중 — 그동안 Stop 되돌림·서브에이전트 안내가 빠진다. 새 세션을 열면 뜸')
+    if install.claude_version() < install.MIN_CLAUDE_FOR_HTTP_HOOK:
+        return rec('❌', 'Claude 게이트 훅(HTTP)', 'Claude Code %s 미만 — install.py 를 다시 실행하면 명령 훅으로 바뀜'
+                   % '.'.join(map(str, install.MIN_CLAUDE_FOR_HTTP_HOOK)))
+    return rec('✅' if g['ok'] else '❌', 'Claude 게이트 훅(HTTP)', g['msg'] or '회수 서버가 받음')
+
+
 def check_claude():
     if not shutil.which('claude'):
         return rec('⚠', 'Claude Code', '미설치 — 건너뜀')
@@ -303,6 +318,7 @@ def check_claude():
     if borrowed:   # 키트 훅 대신 이름만 같은 사용자 훅이 걸려 있다 — 다른 도구의 것이면 지우고 install 재실행
         detail.append('키트 훅 대신 같은 이름의 사용자 훅: ' + '; '.join(borrowed))
     rec('❌' if missing else '⚠' if borrowed else '✅', 'Claude 훅', ' / '.join(detail) or '%d종 등록' % len(events))
+    check_gate_hook(p)
     check_recall_smoke()
     cache = HOME / '.claude/plugins/cache/thedotmack/claude-mem'
     rec('✅' if cache.exists() else '❌', 'Claude claude-mem 플러그인', str(cache) if cache.exists() else '미설치')

@@ -25,6 +25,7 @@
 """
 import argparse
 import datetime as dt
+import fnmatch
 import json
 import os
 import platform
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import urllib.parse
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
@@ -47,6 +49,7 @@ VPY = VENV / ('Scripts/python.exe' if IS_WIN else 'bin/python')
 CM_DIR = Path(os.environ.get('SB_CLAUDE_MEM_DIR') or HOME / '.claude-mem').expanduser()   # sb_config.claude_mem_dir 와 같은 규칙
 sys.path.insert(0, str(KIT / 'bin'))
 import sb_claude_mem  # noqa: E402  claude-mem 버전·chroma-mcp 워커 인자의 기준값(한 곳)
+import sb_config  # noqa: E402  회수 서버 포트·게이트 훅 주소
 
 CLAUDE_MEM_VERSION = os.environ.get('SBKIT_CLAUDE_MEM_VERSION', sb_claude_mem.RECOMMENDED)
 MARK_BEGIN = '<!-- secondbrain-kit:begin -->'
@@ -553,13 +556,25 @@ def _is_ours(command: str) -> bool:
     return posix(KIT) + '/' in c or (posix(VENV) + '/' in c and any(s in c for s in OUR_HOOK_SCRIPTS))
 
 
+def _is_our_gate_url(hook: dict) -> bool:
+    """회수 서버에 거는 우리 게이트 HTTP 훅인가. 포트를 바꾼 뒤의 옛 항목도 찾게 포트는 보지 않고, 주소의 경로와 전용 헤더로 본다."""
+    if hook.get('type') != 'http':
+        return False
+    try:
+        url = urllib.parse.urlsplit(str(hook.get('url') or ''))
+    except ValueError:   # 사용자가 적은 잘못된 주소
+        return False
+    return (url.hostname in ('127.0.0.1', 'localhost') and url.path == sb_config.GATE_HOOK_PATH
+            and sb_config.GATE_HOOK_HEADER in (hook.get('headers') or {}))
+
+
 def _strip_ours(hooks: dict) -> dict:
     """이전 설치가 넣은 우리 훅을 뺀다 — 재설치 멱등, 키트 폴더를 옮겨도 옛 항목이 남지 않는다."""
     out = {}
     for event, groups in (hooks or {}).items():
         kept = []
         for g in groups:
-            hs = [h for h in g.get('hooks', []) if not _is_ours(h.get('command', ''))]
+            hs = [h for h in g.get('hooks', []) if not (_is_ours(h.get('command', '')) or _is_our_gate_url(h))]
             if hs:
                 kept.append(dict(g, hooks=hs))
         if kept:
@@ -614,7 +629,8 @@ def _has_equivalent(hooks: dict, event: str, command: str) -> bool:
     return _find_equivalent(hooks, event, command) is not None
 
 
-def _add(hooks: dict, event: str, matcher, command: str, timeout: int) -> None:
+def _add(hooks: dict, event: str, matcher, command: str, timeout: int, handler=None) -> None:
+    """handler 를 주면 명령 대신 그 훅을 건다. 같은 역할의 사용자 훅을 찾는 기준은 그때도 command(스크립트 이름)다."""
     found = _find_equivalent(hooks, event, command)
     if found:
         user_cmd, same_script = found
@@ -623,7 +639,7 @@ def _add(hooks: dict, event: str, matcher, command: str, timeout: int) -> None:
         else:   # 이름만 겹치는 다른 도구의 훅일 수 있다 — 어떤 명령 때문에 키트 훅을 안 걸었는지 보여 준다
             say(f'  ⚠ 사용자 훅 {user_cmd} 을 같은 역할로 보고 건너뜀({event}) — 키트 훅을 쓰려면 그 훅을 지우고 다시 설치')
         return
-    group = {'hooks': [{'type': 'command', 'command': command, 'timeout': timeout}]}
+    group = {'hooks': [handler or {'type': 'command', 'command': command, 'timeout': timeout}]}
     if matcher is not None:
         group['matcher'] = matcher
     hooks.setdefault(event, []).append(group)
@@ -646,6 +662,74 @@ def stop_gate_cmd() -> str:
             'for f in "%s"/*.needs; do [ -e "$f" ] && exec %s; done; exit 0' % (gate, needs, gate))
 
 
+# HTTP 훅은 2.1.63 에 들어왔지만, 로컬 주소가 일부 컴퓨터에서 거절되던 오류가 2.1.340 에서 고쳐졌다(공식 CHANGELOG).
+# 거절되면 게이트가 말없이 빠지므로 그 버전부터만 쓴다.
+MIN_CLAUDE_FOR_HTTP_HOOK = (2, 1, 340)
+# 서버가 꺼져 있으면 연결이 바로 거절되므로(실측 9ms) 이 제한은 서버가 살아서 답을 못 할 때만 찬다. 명령 훅의 5초를 넘기지 않는다.
+GATE_HTTP_TIMEOUT = 5
+
+
+def _setting(cur: dict, name: str, default: str = '') -> str:
+    """훅이 실제로 보게 될 환경변수 값. Claude 설정의 env 가 셸 환경을 덮는다(공식 문서 settings-reference 'env')."""
+    value = (cur.get('env') or {}).get(name)
+    return str(os.environ.get(name, default) if value is None else value).strip()
+
+
+def _gate_target(cur: dict) -> tuple:
+    """훅과 서버가 함께 쓸 (포트, SB_HOME)."""
+    return _setting(cur, 'SB_RECALLD_PORT') or sb_config.RECALLD_PORT, _setting(cur, 'SB_HOME') or str(SB_HOME)
+
+
+def gate_http_hook(port, home) -> dict:
+    """회상 게이트를 떠 있는 회수 서버에 묻는 훅. 이벤트마다 프로세스 4개(윈도우 1.7~4초)를 만들지 않는다."""
+    names = {'X-SB-Stop-Gate': 'SB_STOP_GATE', 'X-SB-Gate-Dir': 'SB_RECALL_GATE_DIR'}
+    if str(home).isascii():   # 헤더에는 한글 경로를 실을 수 없다(요청 자체가 실패한다). 그런 PC 는 폴더 대조 없이 쓴다
+        names['X-SB-Home'] = 'SB_HOME'
+    return {'type': 'http', 'url': 'http://127.0.0.1:%s%s' % (port, sb_config.GATE_HOOK_PATH), 'timeout': GATE_HTTP_TIMEOUT,
+            'headers': {sb_config.GATE_HOOK_HEADER: '1', **{h: '$' + v for h, v in names.items()}},
+            'allowedEnvVars': sorted(names.values())}
+
+
+def gate_http_blocker(cur: dict, hooks: dict, version: tuple) -> str:
+    """게이트를 HTTP 훅으로 걸지 못하는 이유. ''이면 걸 수 있다. HTTP 훅은 서버가 못 받으면 말없이 빠지므로, 확실하지 않으면 명령 훅으로 둔다."""
+    if _setting(cur, 'SB_GATE_HTTP', '1') == '0':
+        return 'SB_GATE_HTTP=0'
+    if version < MIN_CLAUDE_FOR_HTTP_HOOK:
+        return 'Claude Code %s 미만이거나 버전을 못 읽음' % '.'.join(map(str, MIN_CLAUDE_FOR_HTTP_HOOK))
+    for name, off in (('SB_RECALLD_AUTOSTART', '0'), ('SB_SESSION_CONTEXT', '0'), ('SB_RECALL_BACKEND', 'worker')):
+        if _setting(cur, name) == off:
+            return '%s=%s — 회수 서버가 떠 있다고 볼 수 없음' % (name, off)
+    for name in ('SB_CLAUDE_MEM_DB', 'SB_KO_INDEX', 'SB_RECALL_GATE_DIR'):   # 앞의 둘은 서버 자동 기동을 끈다(ensure_running)
+        if _setting(cur, name):
+            return '%s 를 따로 지정함' % name
+    if not any(_is_ours(h.get('command', '')) for g in hooks.get('SessionStart', []) for h in g.get('hooks', [])):
+        return '회수 서버를 띄우는 키트의 세션 시작 훅이 없음'
+    port, home = _gate_target(cur)
+    if not port.isdigit():
+        return 'SB_RECALLD_PORT 값이 숫자가 아님'
+    hook = gate_http_hook(port, home)
+    urls, names = cur.get('allowedHttpHookUrls'), cur.get('httpHookAllowedEnvVars')
+    if urls is not None and not any(fnmatch.fnmatchcase(hook['url'], str(u)) for u in urls):
+        return 'allowedHttpHookUrls 에 없는 주소'
+    if names is not None and not set(hook['allowedEnvVars']) <= set(names):
+        return 'httpHookAllowedEnvVars 가 %s 를 막음' % '·'.join(hook['allowedEnvVars'])
+    if (cur.get('sandbox') or {}).get('enabled'):
+        return '샌드박스가 켜져 있음(허용 주소에 없으면 훅이 막힌다)'
+    proxy = any(_setting(cur, n) for n in ('https_proxy', 'HTTPS_PROXY', 'http_proxy', 'HTTP_PROXY'))
+    direct = re.split(r'[\s,]+', _setting(cur, 'no_proxy') + ',' + _setting(cur, 'NO_PROXY'))
+    if proxy and not {'127.0.0.1', '*'} & set(direct):
+        return '프록시를 쓰는데 NO_PROXY 에 127.0.0.1 이 없음'
+    import sb_health
+    state = sb_health.gate_server_state(port, home)   # 읽기만 한다 — 서버를 멈추거나 띄우지 않는다
+    if state in ('off', 'ready'):
+        return ''
+    if state == 'old':   # 서버는 활발히 쓰는 PC 에서 며칠씩 안 꺼진다. 옛 코드에 HTTP 훅을 걸면 그동안 게이트가 빠진다
+        WARNINGS.append('회수 서버가 옛 코드로 떠 있어 회상 게이트를 명령 훅으로 걸었습니다(동작은 같고 느림). '
+                        '빠른 HTTP 훅으로 바꾸려면: "%s" "%s" stop 뒤 설치기를 다시 실행' % (VPY, KIT / 'bin' / 'sb_recalld.py'))
+        return '회수 서버가 옛 코드로 떠 있음'
+    return {'other': '포트 %s 의 회수 서버가 다른 SB_HOME 을 씀', 'unknown': '포트 %s 가 답하지 않음(적재 중이거나 다른 프로그램)'}[state] % port
+
+
 def claude_hooks(args) -> None:
     say('\n[6] Claude Code 훅')
     path = HOME / '.claude' / 'settings.json'
@@ -655,16 +739,20 @@ def claude_hooks(args) -> None:
          py_cmd('hooks/session_context.py', '--harness', 'claude'), HOOK_TIMEOUT)
     _add(hooks, 'UserPromptSubmit', None, py_cmd('hooks/sb_recall.py'), HOOK_TIMEOUT)
     # 도구 실패 시 같은 오류를 다룬 과거 기록 회수(세션 해시로 on/control 무작위 대조, 2026-10-21)
-    if claude_version() >= MIN_CLAUDE_FOR_FAILURE_HOOK:
+    version = claude_version()
+    if version >= MIN_CLAUDE_FOR_FAILURE_HOOK:
         _add(hooks, 'PostToolUseFailure', None, py_cmd('hooks/sb_error_recall.py'), 8)
     else:
         say('  건너뜀: 오류 회수 훅(PostToolUseFailure)은 Claude Code %s 이상에서만 등록'
             % '.'.join(map(str, MIN_CLAUDE_FOR_FAILURE_HOOK)))
     gate = py_cmd('hooks/recall_gate.py')
-    _add(hooks, 'PreToolUse', 'AskUserQuestion', gate, 5)
+    why = gate_http_blocker(cur, hooks, version)
+    http = None if why else gate_http_hook(*_gate_target(cur))
+    say('  회상 게이트(Stop·SubagentStart·AskUserQuestion): ' + ('명령 훅 — ' + why if why else 'HTTP 훅 ' + http['url']))
+    _add(hooks, 'PreToolUse', 'AskUserQuestion', gate, 5, http)
     # 회상 여부는 대화기록(transcript)으로 판정 — 도구 호출마다 뜨던 PostToolUse·Edit 훅은 등록하지 않는다
-    _add(hooks, 'Stop', None, stop_gate_cmd(), 5)  # 과거 맥락 질문에 회상 없이 끝내면 1회 되돌림(표식 있을 때만 파이썬)
-    _add(hooks, 'SubagentStart', None, gate, 5)   # 서브에이전트에 기록층 사용법 주입
+    _add(hooks, 'Stop', None, stop_gate_cmd(), 5, http)  # 과거 맥락 질문에 회상 없이 끝내면 1회 되돌림(명령 훅은 표식 있을 때만 파이썬)
+    _add(hooks, 'SubagentStart', None, gate, 5, http)   # 서브에이전트에 기록층 사용법 주입
     cur['hooks'] = hooks
     env = cur.setdefault('env', {})
     env.setdefault('SB_HOME', str(SB_HOME))

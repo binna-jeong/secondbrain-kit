@@ -641,6 +641,51 @@ def check_recall_vectors() -> Dict[str, Any]:
             'msg': '회수 벡터 검색 꺼짐 — 키워드로만 찾는 중({})'.format(str(why)[:120]) if why else ''}
 
 
+def gate_server_state(port, home, timeout: float = 4) -> str:
+    """그 포트의 회수 서버가 회상 게이트 HTTP 훅을 받을 수 있는가(읽기만 한다).
+    'ready' 받음 | 'off' 꺼짐 | 'old' 옛 코드로 떠 있음 | 'other' 다른 SB_HOME 을 씀 | 'unknown' 답이 없음(적재 중)이거나 다른 프로그램.
+    윈도우는 닫힌 포트의 거절까지 약 2초 걸려, timeout 이 그보다 짧으면 꺼진 서버도 'unknown' 이다."""
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:{}/health'.format(port), timeout=timeout) as r:
+            h = json.loads(r.read().decode('utf-8'))
+    except Exception as e:  # noqa: BLE001 — 서버 없음·적재 중·다른 프로그램
+        return 'off' if isinstance(getattr(e, 'reason', e), ConnectionRefusedError) else 'unknown'
+    if not isinstance(h, dict) or h.get('ok') is not True:
+        return 'unknown'
+    if not h.get('gate_hook'):
+        return 'old'
+    same = [os.path.normcase(os.path.realpath(os.path.expanduser(str(p)))) for p in (h.get('home'), home)]
+    return 'ready' if same[0] == same[1] else 'other'
+
+
+def check_gate_hook(settings: Optional[Path] = None) -> Dict[str, Any]:
+    """회상 게이트를 HTTP 훅으로 건 PC 에서 회수 서버가 그 훅을 받을 수 있는가(2026-12-25). 옛 코드로 떠 있는 서버는 501 을
+    돌려주고 Claude Code 는 그것을 비차단 오류로 넘기므로, Stop 되돌림·서브에이전트 안내가 빠진 채 간다. 서버는 요청이 있는 한
+    안 꺼져(6시간 유휴) 그 상태가 며칠씩 갈 수 있다. 서버를 대신 멈추지는 않고 알리기만 한다."""
+    import urllib.parse
+    try:
+        cur = json.loads((settings or Path.home() / '.claude' / 'settings.json').read_text(encoding='utf-8'))
+        env = cur.get('env') or {}
+        urls = sorted({str(h.get('url')) for groups in (cur.get('hooks') or {}).values() for g in groups for h in g.get('hooks', [])
+                       if h.get('type') == 'http' and sb_config.GATE_HOOK_HEADER in (h.get('headers') or {})})
+        ports = [str(urllib.parse.urlsplit(u).port) for u in urls]
+    except (OSError, ValueError, AttributeError, TypeError):
+        urls = []
+    if not urls:
+        return {'ok': True, 'msg': '', 'skipped': 'command hook'}
+    # 훅과 서버는 Claude 설정의 env 를 받아 돈다 — 이 점검을 셸·스케줄러에서 돌려도 그 값을 기준으로 본다
+    port = str(env.get('SB_RECALLD_PORT') or os.environ.get('SB_RECALLD_PORT') or sb_config.RECALLD_PORT)
+    if ports != [port]:
+        return {'ok': False, 'msg': '회상 게이트 훅 주소({})가 회수 서버 포트({})와 다름 — 설치기를 다시 실행'.format(', '.join(urls), port)}
+    state = gate_server_state(port, env.get('SB_HOME') or sb_config.home(), timeout=1)
+    why = {'old': '옛 코드로 떠 있어', 'other': '다른 SB_HOME 을 써서'}.get(state)
+    if why:
+        return {'ok': False, 'msg': '회수 서버가 {} 회상 게이트(Stop·서브에이전트 안내)가 빠지는 중 — '
+                                    'sb_recalld.py stop 뒤 새 세션을 열면 해결'.format(why)}
+    # 꺼짐은 'recall' 점검이 본다. 적재 중에는 /health 가 답하지 않지만 게이트 훅에는 답하므로 문제로 보지 않는다
+    return {'ok': True, 'msg': ''} if state == 'ready' else {'ok': True, 'msg': '', 'skipped': 'recalld ' + state}
+
+
 def recall_usage(days: int = 7) -> Dict[str, Any]:
     """활용 통계(정보용, 실패 판정 없음): 최근 N일 회수 주입·빈 결과·기간 질문 안내·확인 게이트 판정 수."""
     since = time.time() - days * 86400
@@ -807,6 +852,7 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
         out['chroma-owner'] = check_chroma_owner()
     if services:
         out['reranker'] = check_reranker()
+        out['gate-hook'] = check_gate_hook()
         out['recall-vectors'] = check_recall_vectors()
     out['usage'] = recall_usage()
     problems = [k for k, v in out.items() if isinstance(v, dict) and v.get('ok') is False]

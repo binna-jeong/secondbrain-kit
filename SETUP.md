@@ -122,7 +122,7 @@ Codex만 쓰는 PC(Claude 구독 없음)라면 설치 전에 관측 요약 LLM�
 | `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` | "세컨브레인 기억 규칙" 블록 추가 (기존 내용은 그대로) |
 | uv 도구 `chroma-mcp` | 설치된 claude-mem 워커와 같은 요구에 pydantic 2.14 미만 고정을 더한 chroma-mcp(버전은 워커가 정한다). claude-mem 워커가 이것을 다시 써서 벡터 동기화가 pydantic 비호환으로 멈추지 않는다 |
 | 자동 작업 | 한국어 색인 매시간, 야간 정리 05:07 (맥 launchd / 윈도우 작업 스케줄러) |
-| 상주 회수 서버 | `sb_recalld`(127.0.0.1:37791). 스케줄이 아니라 세션을 열 때 뜨고, 6시간 쓰지 않으면 스스로 꺼진다 |
+| 상주 회수 서버 | `sb_recalld`(127.0.0.1:37791). 스케줄이 아니라 세션을 열 때 뜨고, 6시간 쓰지 않으면 스스로 꺼진다. 회상 게이트 훅(Stop·SubagentStart·AskUserQuestion)도 이 서버가 답한다 |
 
 바뀐 설정 파일은 모두 `<파일>.sbkit-bak-<시각>`으로 백업된다.
 
