@@ -1006,6 +1006,25 @@ def emit(ctx: str) -> None:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}}))  # ASCII 이스케이프(윈도우 인코딩)
 
 
+def drop_old_state(cutoff: float) -> None:
+    """STATE_DIR 에서 cutoff 보다 오래된 파일을 지운다. 윈도우의 scandir 는 폴더를 읽을 때 수정 시각까지 함께 받아 파일마다 묻지 않는다.
+    그 값은 늦게 갱신될 수 있어, 오래돼 보이는 것만 파일에 직접 물어 확인하고 지운다."""
+    old = []
+    with os.scandir(STATE_DIR) as entries:
+        for e in entries:
+            try:
+                if e.stat().st_mtime < cutoff:
+                    old.append(e.path)
+            except OSError:
+                pass
+    for path in old:
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def main():
     try:
         raw = json.loads(sys.stdin.read() or "{}")
@@ -1051,14 +1070,7 @@ def main():
     project = claude_mem_project(sid, str(raw.get("cwd") or ""))
     state_path = state_file(sid, ".json")
     if not os.path.exists(state_path):   # 새 세션일 때만: 오래된 세션 상태 파일 정리
-        cutoff = time.time() - STATE_TTL_DAYS * 86400
-        for name in os.listdir(STATE_DIR):
-            fp = os.path.join(STATE_DIR, name)
-            try:
-                if os.path.getmtime(fp) < cutoff:
-                    os.remove(fp)
-            except OSError:
-                pass
+        drop_old_state(time.time() - STATE_TTL_DAYS * 86400)
     lk = _Locked(state_path)
     try:
         lk.__enter__()
