@@ -125,6 +125,83 @@ class RelabelTests(Fixture):
             self.assertIsNone(sb_relabel.apply({3: 'kit'}, dry_run=True))
         self.assertEqual(self.project(3), 'work')
 
+    def relabel(self, mapping):
+        with contextlib.redirect_stdout(open(os.devnull, 'w', encoding='utf-8')):
+            return sb_relabel.apply(mapping)
+
+    def index_rows(self):
+        with contextlib.closing(sqlite3.connect(self.index)) as ko:   # 만든 시각(indexed_at)만 빼고 전부
+            return (ko.execute('SELECT obs_id, project, content_hash, tokenizer FROM ko_docs ORDER BY obs_id').fetchall(),
+                    ko.execute('SELECT rowid, obs_id, project, body FROM ko_fts ORDER BY rowid').fetchall())
+
+    def test_ko_sync_finds_rows_by_rowid_not_by_full_scan(self):
+        # obs_id 는 fts5 UNINDEXED 열이라 조건으로 쓰면 행마다 색인 전체를 훑는다(2만 건 색인에서 한 행 0.2초)
+        import sb_fts_ko
+        sb_fts_ko.build()
+        real, seen = sb_fts_ko.open_index, []
+
+        def traced(*args, **kwargs):
+            conn = real(*args, **kwargs)
+            conn.set_trace_callback(seen.append)
+            return conn
+        with patch.object(sb_fts_ko, 'open_index', traced):
+            self.relabel({2: 'kit', 3: 'kit'})
+        used = [sql for sql in seen if sql.startswith(('SELECT', 'DELETE')) and ' ko_fts ' in sql]
+        self.assertEqual(len(used), 4)   # 두 행 × (읽기 + 지우기)
+        with contextlib.closing(sqlite3.connect(self.index)) as ko:
+            def plan(sql):
+                return [row[3] for row in ko.execute('EXPLAIN QUERY PLAN ' + sql)]
+            one_row, full_scan = plan('SELECT body FROM ko_fts WHERE rowid=1'), plan('SELECT body FROM ko_fts WHERE obs_id=1')
+            self.assertNotEqual(one_row, full_scan)
+            for sql in used:
+                self.assertEqual(plan(sql), one_row, sql)
+
+    def test_next_index_build_skips_moved_rows(self):
+        # content_hash 에 project 가 들어 있어, 함께 고치지 않으면 다음 매시간 색인이 옮긴 행을 모두 다시 분석한다
+        import sb_fts_ko
+        sb_fts_ko.build()
+        journal = self.relabel({2: 'kit', 3: 'kit'})
+        moved = self.index_rows()
+        self.assertEqual(sb_fts_ko.build()['indexed'], 0)
+        sb_fts_ko.build(full=True)
+        self.assertEqual(self.index_rows(), moved)   # 처음부터 다시 만든 색인과 같다
+        with contextlib.redirect_stdout(open(os.devnull, 'w', encoding='utf-8')):
+            sb_relabel.undo(str(journal))
+        self.assertEqual(sb_fts_ko.build()['indexed'], 0)
+
+    def test_index_recovers_after_undo_that_could_not_sync(self):
+        # 되돌리기의 색인 단계가 잠금으로 실패한 경우. 해시가 옮기기 전 값으로 남아 있으면 다음 색인이 '변경 없음'으로 보고
+        # 꼬리표가 틀린 채 굳는다
+        import sb_fts_ko
+        sb_fts_ko.build()
+        journal = self.relabel({3: 'kit'})
+        with patch.object(sb_relabel, '_sync_ko'), contextlib.redirect_stdout(open(os.devnull, 'w', encoding='utf-8')):
+            sb_relabel.undo(str(journal))
+        sb_fts_ko.build()
+        self.assertEqual(self.index_rows()[1][-1][:3], (3, 3, 'work'))
+
+    def test_row_edited_before_move_is_still_reindexed(self):
+        import sb_fts_ko
+        sb_fts_ko.build()
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE observations SET narrative='오로라 관측 일지' WHERE id=3")
+            db.commit()
+        self.relabel({2: 'kit', 3: 'kit'})
+        self.assertEqual(sb_fts_ko.search_ko('오로라', 5), [])
+        self.assertEqual(sb_fts_ko.build()['indexed'], 1)   # 본문이 바뀐 3번만
+        self.assertEqual([oid for oid, _score in sb_fts_ko.search_ko('오로라', 5, projects=['kit'])], [3])
+
+    def test_row_missing_from_fts_is_still_repaired(self):
+        # 본문 행을 못 찾았는데 해시만 새것으로 바꾸면 다음 색인이 '변경 없음'으로 보고 영영 고치지 않는다
+        import sb_fts_ko
+        sb_fts_ko.build()
+        with contextlib.closing(sqlite3.connect(self.index)) as ko:
+            ko.execute('DELETE FROM ko_fts WHERE rowid=3')
+            ko.commit()
+        self.relabel({3: 'kit'})
+        self.assertEqual(sb_fts_ko.build()['indexed'], 1)
+        self.assertEqual(self.index_rows()[1][-1][:3], (3, 3, 'kit'))
+
 
 if __name__ == '__main__':
     unittest.main()
