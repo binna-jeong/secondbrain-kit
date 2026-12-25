@@ -121,7 +121,7 @@ class HasEquivalentTest(unittest.TestCase):
         self.assertEqual(len(hooks['SessionStart']), 1)
         self.assertEqual(len(hooks['Stop']), 1)
         self.assertEqual(len(hooks['PreToolUse']), 1)   # 사용자 훅이 없는 이벤트엔 키트 훅을 건다
-        self.assertTrue(inst._is_ours(hooks['PreToolUse'][0]['hooks'][0]['command']))
+        self.assertTrue(inst._is_ours(inst._hook_text(hooks['PreToolUse'][0]['hooks'][0])))
 
     def test_same_script_is_kit_old_form_but_name_only_match_is_loose(self):
         # 같은 .py 이름(경로·인자만 다름)은 키트의 예전 형식, .sh 래퍼 등 이름만 겹치면 다른 도구의 것일 수 있다

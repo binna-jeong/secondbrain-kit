@@ -42,6 +42,7 @@
   - [ ] Claude 훅 6종(SessionStart·UserPromptSubmit·PreToolUse(AskUserQuestion)·Stop·SubagentStart·PostToolUseFailure). PostToolUseFailure는 Claude Code 2.1.119 이상에서만 걸리므로 그보다 낮으면 `5종 등록`이 정상이다. 키트는 도구 호출마다 뜨는 PostToolUse 훅을 두지 않는다(claude-mem 플러그인의 캡처 훅은 별개). Claude claude-mem 플러그인도 확인 (Claude 쓰는 경우)
   - [ ] **회수 훅 실동작** — 한국어 프롬프트를 실제로 넣어 주입이 나오는지(등록 여부만으론 부족: 윈도우 cp949에서 조용히 전부 빗나간 사례)
   - [ ] 윈도우: `sb 명령(Git Bash)` — Claude Code 의 Bash 도구는 `sb.cmd` 를 `sb` 로 못 부른다
+  - [ ] 윈도우: `Claude 훅 실행 파일` — ❌면 훅이 하나도 안 돈다(기본 파이썬이 없어짐, 또는 Claude Code 2.1.139 미만으로 내려감). 설치기 재실행
   - [ ] Codex 훅, **Codex 훅 신뢰 N개**, Codex claude-mem 플러그인 훅 = 꺼짐 (Codex 쓰는 경우)
   - [ ] 규칙 블록 (CLAUDE.md / AGENTS.md)
   - [ ] 상태층(state.db)
