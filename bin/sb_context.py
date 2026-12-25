@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 
 BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
+import sb_config  # noqa: E402
 import sb_recalld  # noqa: E402
 import sb_scope  # noqa: E402
 
@@ -119,7 +120,8 @@ def recall(query: str, project: str = '') -> Optional[List[Dict[str, Any]]]:
     if project:
         params['project'] = project
     try:
-        with urllib.request.urlopen(recalld_url() + '/recall?' + urllib.parse.urlencode(params), timeout=RECALLD_TIMEOUT) as r:
+        url = sb_config.fail_fast(recalld_url() + '/recall?' + urllib.parse.urlencode(params))
+        with urllib.request.urlopen(url, timeout=RECALLD_TIMEOUT) as r:
             d = json.loads(r.read().decode('utf-8'))
         return d.get('items', []) if (d.get('gate') or {}).get('pass') else []
     except (OSError, ValueError, AttributeError):

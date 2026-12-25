@@ -58,7 +58,7 @@ def arm(sid: str) -> str:
 
 def recall(query: str):
     url = _recalld_url() + "/recall?" + urllib.parse.urlencode({"q": query[:QUERY_CHARS], "limit": str(MAX_ITEMS)})
-    with urllib.request.urlopen(url, timeout=RECALLD_TIMEOUT) as r:
+    with urllib.request.urlopen(sb_config.fail_fast(url), timeout=RECALLD_TIMEOUT) as r:
         d = json.loads(r.read().decode())
     if not (d.get("gate") or {}).get("pass"):
         return []
