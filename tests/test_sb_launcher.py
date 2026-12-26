@@ -1,4 +1,4 @@
-"""sb 실행 파일(설치기 9단계). 윈도우에서는 venv 껍데기와 sh.exe 를 거치지 않고, 결과는 껍데기를 거친 것과 같아야 한다."""
+"""sb 실행 파일(설치기 9단계). 윈도우 Git Bash 에서는 venv 껍데기와 sh.exe 를 거치지 않고, 결과는 껍데기를 거친 것과 같아야 한다."""
 import contextlib
 import importlib.util
 import io
@@ -60,11 +60,12 @@ class LauncherTest(unittest.TestCase):
         text = self.inst.win_launchers(False)
         self.assertNotIn('__PYVENV_LAUNCHER__', ''.join(text.values()))
         self.assertTrue(text['sb'].startswith('#!/bin/sh\n'))
+        self.assertEqual(self.inst.win_launchers(True)['sb.cmd'], text['sb.cmd'])   # PowerShell·cmd 쪽은 바꾸지 않는다
         self.inst.VPY = self.root / 'none' / 'Scripts' / 'python.exe'
         self.assertFalse(self.inst.venv_without_shim())
 
 
-@unittest.skipUnless(IS_WIN, '윈도우 실행 파일')
+@unittest.skipUnless(IS_WIN and git_bash(), '윈도우 Git Bash 실행 파일')
 class WindowsLauncherTest(LauncherTest):
     def setUp(self):
         super().setUp()
@@ -79,10 +80,7 @@ class WindowsLauncherTest(LauncherTest):
             (self.bin / name).write_text(text, encoding='utf-8', newline='')
 
     def shells(self):
-        out = {'cmd': 'cmd /d /c ""%s" %%s"' % (self.bin / 'sb.cmd')}
-        if git_bash():
-            out['bash'] = [git_bash(), '--noprofile', '--norc', '-c']
-        return out
+        return {'cmd': 'cmd /d /c ""%s" %%s"' % (self.bin / 'sb.cmd'), 'bash': [git_bash(), '--noprofile', '--norc', '-c']}
 
     def run_in(self, shell, args='a "b c"'):
         env = {k: v for k, v in os.environ.items() if k.upper() not in ('PYTHONHOME', 'PYTHONPATH', '__PYVENV_LAUNCHER__')}
@@ -105,11 +103,9 @@ class WindowsLauncherTest(LauncherTest):
         """venv 의 python.exe 를 못 쓰게 바꿔도 돈다 = 껍데기를 거치지 않았다"""
         self.write()
         self.inst.VPY.write_bytes(b'not a program')
-        for shell in self.shells():
-            r = self.run_in(shell)
-            self.assertEqual(r.returncode, 7, (shell, r.stderr))
+        r = self.run_in('bash')
+        self.assertEqual(r.returncode, 7, r.stderr)
 
-    @unittest.skipUnless(git_bash(), 'Git Bash 없음')
     def test_korean_paths_in_git_bash(self):
         """윈도우 사용자 폴더 이름이 한글이면 venv·키트 경로에 한글이 든다. 껍데기를 거친 것과 같고, 껍데기 없이 떠야 한다"""
         venv = self.root / '한글 폴더' / 'v'
@@ -152,11 +148,6 @@ class WindowsLauncherTest(LauncherTest):
             r = self.run_in(shell)
             self.assertNotEqual(r.returncode, 7, shell)
 
-    def test_variables_do_not_leak_into_the_users_cmd_window(self):
-        self.write()
-        r = subprocess.run('cmd /d /c ""%s" x & set | findstr /i "sbkit PYVENV" & echo end"' % (self.bin / 'sb.cmd'), input=b'', capture_output=True, timeout=120)
-        self.assertEqual(r.stdout.decode('utf-8', 'replace').splitlines()[1:], ['end'])
-
     def test_doctor_reports_old_launchers_only(self):
         doctor = load('sbkit_doctor_launcher', 'doctor.py')
         home = self.root / 'sbhome'
@@ -166,10 +157,10 @@ class WindowsLauncherTest(LauncherTest):
                 for name, text in self.inst.win_launchers(direct).items():
                     (d / name).write_text(text, encoding='utf-8', newline='')
             with mock.patch.object(doctor.sb_config, 'home', return_value=home):
-                self.assertEqual(len(doctor._old_sb_launchers(str(self.bin / 'sb.CMD'))), 0 if direct else 4)
+                self.assertEqual(len(doctor._old_sb_launchers(str(self.bin / 'sb.CMD'))), 0 if direct else 2)
         (self.bin / 'sb').write_text('#!/bin/sh\necho 남의 도구\n', encoding='utf-8')
         with mock.patch.object(doctor.sb_config, 'home', return_value=self.root / 'none'):
-            self.assertEqual(doctor._old_sb_launchers(str(self.bin / 'sb.CMD')), [str(self.bin / 'sb.cmd')])
+            self.assertEqual(doctor._old_sb_launchers(str(self.bin / 'sb.CMD')), [])
 
 
 if __name__ == '__main__':

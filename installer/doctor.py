@@ -611,16 +611,15 @@ def check_sb():
 
 
 def _old_sb_launchers(found) -> list:
-    """키트의 sb 실행 파일 중 venv 껍데기를 거치는 옛것. PATH 에서 먼저 잡히는 것(손으로 둔 사본일 수 있다)과 설치기가 둔 것을 본다."""
+    """키트의 Git Bash 용 sb 실행 파일 중 venv 껍데기를 거치는 옛것. PATH 에서 먼저 잡히는 것(손으로 둔 사본일 수 있다)과 설치기가 둔 것을 본다."""
     out = []
     for d in dict.fromkeys(p for p in (found and Path(found).parent, sb_config.home() / 'bin') if p):
-        for name in ('sb', 'sb.cmd'):
-            try:
-                text = (d / name).read_text(encoding='utf-8', errors='replace')
-            except OSError:
-                continue
-            if 'sb.py' in text and '__PYVENV_LAUNCHER__' not in text:
-                out.append(str(d / name))
+        try:
+            text = (d / 'sb').read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        if 'sb.py' in text and '__PYVENV_LAUNCHER__' not in text:
+            out.append(str(d / 'sb'))
     return out
 
 
