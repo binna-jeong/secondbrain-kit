@@ -249,6 +249,9 @@ RERANK_BUDGET = float(os.environ.get('SB_RECALLD_RERANK_BUDGET', '1.5'))
 RERANK_MAXLEN = int(os.environ.get('SB_RECALLD_RERANK_MAXLEN', '0') or 0)   # 0 = mps 512, 그 밖 256
 RERANK_THREADS = int(os.environ.get('SB_RECALLD_RERANK_THREADS', '0') or 0)   # 0 = torch 기본(CPU에서만 적용)
 RERANK_DEVICE = os.environ.get('SB_RECALLD_RERANK_DEVICE', 'auto')   # auto | torch | openvino
+# torch 없이 실어도 입력이 같은 것을 확인한 모델(2026-12-26, transformers 5.26·tokenizers 0.23). transformers 는 모델에 따라
+# tokenizer.json 을 그대로 쓰지 않고 토크나이저를 새로 만든다 — 확인하지 않은 모델은 지금까지처럼 transformers 로 싣는다.
+LEAN_MODELS = ('nlpai-lab/KURE-Reranker-nano',)
 RERANK_REMEASURE = 600.0   # 예산 부족으로 건너뛴 뒤 이 간격마다 뒤에서 다시 잰다(전원 연결 등으로 빨라졌는지)
 # 응답 마감(2026-12-05). 훅은 서버 답을 SB_RECALLD_TIMEOUT(5초) 기다린다. 키워드 자리 대기(FTS_WAIT 3초)와 재순위 대기(예산의 2배)가
 # 겹치면 7초를 넘길 수 있어, 재순위는 이 마감(훅 대기보다 1초 앞)까지 남은 시간만 쓴다.
@@ -452,24 +455,67 @@ def _openvino_gpu():
         return None
 
 
+def _openvino_dir():
+    return Path(sb_config.sb_path('models')) / RERANK_MODEL.replace('/', '--')
+
+
+def _openvino_paths():
+    """(모델 스냅샷 폴더, 변환본 폴더). 스냅샷은 허깅페이스 캐시에 없으면 None."""
+    from huggingface_hub import try_to_load_from_cache
+    config = try_to_load_from_cache(RERANK_MODEL, 'config.json')
+    snapshot = Path(config).parent if isinstance(config, str) else None
+    return snapshot, _openvino_dir() / ('openvino-' + (snapshot.name[:12] if snapshot else 'local'))
+
+
+def _lean_ready():
+    """torch 없이 재순위기를 실을 수 있나: 확인한 모델이고 변환본이 온전히 있다. 맥은 mps 확인에 torch 가 필요해 뺀다."""
+    if sys.platform == 'darwin' or RERANK_DEVICE not in ('auto', 'openvino') or RERANK_MODEL not in LEAN_MODELS:
+        return False
+    if not _openvino_dir().is_dir():   # OpenVINO 로 돌린 적 없는 PC — 패키지를 읽어 보지도 않는다
+        return False
+    snapshot, out = _openvino_paths()
+    files = [out / 'model.xml', out / 'model.bin']
+    return snapshot is not None and all(f.is_file() and f.stat().st_size > 0 for f in files)
+
+
+def _file_tokenizer(snapshot, max_length):
+    """AutoTokenizer(truncation=True, padding='max_length') 와 같은 입력을 내는 tokenizers 토크나이저.
+    패딩·잘림 설정은 모델 폴더의 파일에서 읽고, 서로 어긋나면 예외를 낸다(transformers 로 싣는 길로 간다)."""
+    from tokenizers import Tokenizer
+    conf, model = (json.loads((snapshot / n).read_text(encoding='utf-8')) for n in ('tokenizer_config.json', 'config.json'))
+    tok = Tokenizer.from_file(str(snapshot / 'tokenizer.json'))
+    pad = conf['pad_token']
+    pad = pad['content'] if isinstance(pad, dict) else pad
+    pad_id = tok.token_to_id(pad)
+    if pad_id is None or pad_id != model['pad_token_id']:
+        raise ValueError(f'pad token mismatch: {pad_id} != {model["pad_token_id"]}')
+    cut, fill = tok.truncation or {}, tok.padding or {}
+    tok.enable_truncation(max_length, strategy='longest_first',
+                          direction=conf.get('truncation_side') or cut.get('direction', 'right'))
+    tok.enable_padding(length=max_length, pad_id=pad_id, pad_token=pad,
+                       direction=conf.get('padding_side') or fill.get('direction', 'right'))
+    return tok
+
+
 class _OpenVinoReranker:
     """CrossEncoder.predict 와 같은 꼴(질의·문서 쌍 → 점수)로 OpenVINO 장치에서 돈다. 처음 한 번 PyTorch 모델을
     OpenVINO 형식(16비트)으로 바꿔 SB_HOME/models 에 두고, 컴파일 결과도 캐시한다. 인텔 내장 GPU 점수는 PyTorch CPU 와
     순위 상관 .998~1.0, 상위 3개 일치(2026-12-05, 후보 30·입력 256, 질의 4개). 변환본은 모델 스냅샷별 폴더에
-    임시 폴더로 만든 뒤 이름을 바꿔 넣는다(저장이 도중에 끊겨도 반쯤 파일을 읽지 않게)."""
+    임시 폴더로 만든 뒤 이름을 바꿔 넣는다(저장이 도중에 끊겨도 반쯤 파일을 읽지 않게).
+    lean=True 면 이미 있는 변환본을 transformers·torch 없이 싣는다(_lean_ready 가 참일 때만)."""
 
-    def __init__(self, device, max_length):
+    def __init__(self, device, max_length, lean=False):
         import numpy as np
         import openvino as ov
-        from transformers import AutoTokenizer
-        self.np, self.max_length = np, max_length
-        self.tokenizer = AutoTokenizer.from_pretrained(RERANK_MODEL, local_files_only=True)
-        base = Path(sb_config.sb_path('models')) / RERANK_MODEL.replace('/', '--')
-        from huggingface_hub import try_to_load_from_cache
-        config = try_to_load_from_cache(RERANK_MODEL, 'config.json')
-        out = base / ('openvino-' + (Path(config).parent.name[:12] if isinstance(config, str) else 'local'))
+        self.np, self.max_length, self.lean = np, max_length, lean
+        snapshot, out = _openvino_paths()
         xml = out / 'model.xml'
-        if not xml.exists():
+        if lean:
+            self.tokenizer = _file_tokenizer(snapshot, max_length)
+        else:
+            from transformers import AutoTokenizer
+            self.tokenizer = AutoTokenizer.from_pretrained(RERANK_MODEL, local_files_only=True)
+        if not lean and not xml.exists():
             import torch
             from transformers import AutoModelForSequenceClassification
             source = AutoModelForSequenceClassification.from_pretrained(RERANK_MODEL, local_files_only=True).eval()
@@ -487,12 +533,18 @@ class _OpenVinoReranker:
         model = core.read_model(str(xml))
         model.reshape({inp.get_any_name(): [-1, max_length] for inp in model.inputs})
         self.compiled = core.compile_model(model, device, {'PERFORMANCE_HINT': 'LATENCY',
-                                                           'CACHE_DIR': str(base / 'openvino-cache')})
+                                                           'CACHE_DIR': str(_openvino_dir() / 'openvino-cache')})
 
-    def predict(self, pairs, batch_size=16):
+    def _encode(self, pairs):
+        if self.lean:
+            enc = self.tokenizer.encode_batch(list(pairs))
+            return [self.np.array(rows, dtype='int64') for rows in ([e.ids for e in enc], [e.attention_mask for e in enc])]
         enc = self.tokenizer([q for q, _ in pairs], [t for _, t in pairs], truncation=True,
                              max_length=self.max_length, padding='max_length', return_tensors='np')
-        out = self.compiled([enc['input_ids'].astype('int64'), enc['attention_mask'].astype('int64')])
+        return [enc['input_ids'].astype('int64'), enc['attention_mask'].astype('int64')]
+
+    def predict(self, pairs, batch_size=16):
+        out = self.compiled(self._encode(pairs))
         return self.np.asarray(out[0]).reshape(-1)
 
 
@@ -520,16 +572,47 @@ class Reranker:
         self.worker = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='rerank')
         self.worker.submit(self._load)
 
+    def _load_lean(self):
+        """OpenVINO 변환본이 있고 그래픽 장치가 보이면 torch·sentence_transformers 를 싣지 않는다. 계산은 OpenVINO 가 하는데도
+        둘을 실으면 적재가 3초에서 20초로, 확보 메모리가 0.7GB 늘어난다(2026-12-26). 못 하면 False — 지금까지의 길로
+        싣고, 실패였으면 이유를 남긴다."""
+        try:
+            gpu = _openvino_gpu() if _lean_ready() else None
+            if not gpu:
+                return False
+            maxlen = RERANK_MAXLEN or 256
+            with self.predict_lock:
+                model = _OpenVinoReranker(gpu, maxlen, lean=True)
+                self._measure(model, maxlen)
+            self._publish(model, 'openvino-' + gpu)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            reason = ' '.join(str(exc).split())[:300]   # OpenVINO 오류는 여러 줄이다
+            sys.stderr.write(f'sb_recalld: reranker without torch failed, loading torch: {type(exc).__name__}: {reason}\n')
+            return False
+
+    def _measure(self, model, maxlen):
+        probe = [('기준 확인', '기록 ' * maxlen)] * 2
+        model.predict(probe, batch_size=16)   # 첫 예측은 준비 비용이 섞여 버리고 두 번째로 잰다
+        began = time.perf_counter()
+        model.predict(probe, batch_size=16)
+        self.pair_s = (time.perf_counter() - began) / len(probe)
+
+    def _publish(self, model, backend):
+        self.backend, self.measured = backend, time.time()
+        self.model = model   # 쌍당 시간을 잰 뒤에야 내놓는다 — 그 전 요청이 예산 없이 후보를 다 넘기지 않게
+
     def _load(self):
         try:
             os.environ.setdefault('HF_HUB_OFFLINE', '1')
+            if self._load_lean():
+                return
             from sentence_transformers import CrossEncoder
             import torch
             device = 'mps' if torch.backends.mps.is_available() else 'cpu'
             maxlen = RERANK_MAXLEN or (512 if device == 'mps' else 256)
             model, backend = None, 'torch-' + device
             gpu = _openvino_gpu() if device == 'cpu' and RERANK_DEVICE in ('auto', 'openvino') else None
-            probe = [('기준 확인', '기록 ' * maxlen)] * 2
             # 모델 생성(가중치를 장치로 옮김)도 다른 재순위기의 예측과 겹치면 mps 에서 프로세스가 죽는다(시험에서 재현) —
             # 생성부터 측정까지 한 잠금 안에서 한다.
             with self.predict_lock:
@@ -542,12 +625,8 @@ class Reranker:
                     if device == 'cpu' and RERANK_THREADS > 0:
                         torch.set_num_threads(RERANK_THREADS)
                     model = CrossEncoder(RERANK_MODEL, device=device, max_length=maxlen, local_files_only=True)
-                model.predict(probe, batch_size=16)   # 첫 예측은 준비 비용이 섞여 버리고 두 번째로 잰다
-                began = time.perf_counter()
-                model.predict(probe, batch_size=16)
-                self.pair_s = (time.perf_counter() - began) / len(probe)
-            self.backend, self.measured = backend, time.time()
-            self.model = model   # 쌍당 시간을 잰 뒤에야 내놓는다 — 그 전 요청이 예산 없이 후보를 다 넘기지 않게
+                self._measure(model, maxlen)
+            self._publish(model, backend)
         except Exception as exc:  # noqa: BLE001
             self.error = str(exc)[:300]
 
