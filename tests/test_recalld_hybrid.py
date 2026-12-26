@@ -339,6 +339,16 @@ class LeanLoadTests(unittest.TestCase):
         self.assertEqual(seen, [None, None])
         self.assertIsNotNone(r.model)
 
+    def test_slow_probe_during_startup_is_measured_again(self) -> None:
+        # 기동 중 다른 일에 밀려 느리게 잰 값으로 재순위가 줄거나 10분간 꺼지면 안 된다. (시작, 끝) 시각을 정해 준다.
+        for clock, pair_s, retry_now in (((0, .08), .04, False),                            # 평소에는 한 번만 잰다
+                                         ((0, 2, 5, 5.5, 6, 6.08), .04, False),            # 느리면 다시 재어 가장 빠른 값
+                                         ((0, 2, 3, 6, 7, 9, 10, 12, 13, 15), 1.0, True)):  # 끝내 느리면 다음 요청 때 바로 다시
+            with self.subTest(clock=clock), patch.object(sb_recalld.time, 'perf_counter', side_effect=clock):
+                r, err = self.load()
+                self.assertAlmostEqual(r.pair_s, pair_s)
+                self.assertEqual((r.backend, err, r.measured == 0.0), ('openvino-GPU', [], retry_now))
+
     def test_incomplete_conversion_goes_the_old_way(self) -> None:
         self.with_torch()
         for name in self.FILES:

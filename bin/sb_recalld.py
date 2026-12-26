@@ -252,6 +252,7 @@ RERANK_DEVICE = os.environ.get('SB_RECALLD_RERANK_DEVICE', 'auto')   # auto | to
 # torch 없이 실어도 입력이 같은 것을 확인한 모델(2026-12-26, transformers 5.26·tokenizers 0.23). transformers 는 모델에 따라
 # tokenizer.json 을 그대로 쓰지 않고 토크나이저를 새로 만든다 — 확인하지 않은 모델은 지금까지처럼 transformers 로 싣는다.
 LEAN_MODELS = ('nlpai-lab/KURE-Reranker-nano',)
+SLOW_PAIR = 0.1   # 기동 때 잰 쌍당 시간(초)이 이보다 길면 다른 일에 밀린 것일 수 있다(그 PC 내장 그래픽 평소 0.045)
 OV_BATCH = 10   # OpenVINO 한 번에 넣는 쌍. 30쌍을 한꺼번에 넣을 때보다 메모리가 190MB 적고 시간·점수는 같다(2026-12-26)
 RERANK_REMEASURE = 600.0   # 예산 부족으로 건너뛴 뒤 이 간격마다 뒤에서 다시 잰다(전원 연결 등으로 빨라졌는지)
 # 응답 마감(2026-12-05). 훅은 서버 답을 SB_RECALLD_TIMEOUT(5초) 기다린다. 키워드 자리 대기(FTS_WAIT 3초)와 재순위 대기(예산의 2배)가
@@ -586,20 +587,27 @@ class Reranker:
             maxlen = RERANK_MAXLEN or 256
             with self.predict_lock:
                 model = _OpenVinoReranker(gpu, maxlen, lean=True)
-                self._measure(model, maxlen)
+                # 이 길은 색인·벡터를 싣는 도중에 끝난다. CPU 를 다투면 쌍당 시간이 열 배로 부풀어(회수 5개와 겹쳤을 때 556ms,
+                # 평소 45ms) 재순위할 후보가 줄거나 10분간 건너뛰므로, 느리면 더 재어 가장 빠른 값을 쓴다.
+                self._measure(model, maxlen, tries=5)
             self._publish(model, 'openvino-' + gpu)
+            if self.pair_s > SLOW_PAIR:
+                self.measured = 0.0   # 그래도 느리면 다음 요청 때 바로 다시 잰다(RERANK_REMEASURE 를 기다리지 않는다)
             return True
         except Exception as exc:  # noqa: BLE001
             reason = ' '.join(str(exc).split())[:300]   # OpenVINO 오류는 여러 줄이다
             sys.stderr.write(f'sb_recalld: reranker without torch failed, loading torch: {type(exc).__name__}: {reason}\n')
             return False
 
-    def _measure(self, model, maxlen):
+    def _measure(self, model, maxlen, tries=1):
         probe = [('기준 확인', '기록 ' * maxlen)] * 2
         model.predict(probe, batch_size=16)   # 첫 예측은 준비 비용이 섞여 버리고 두 번째로 잰다
-        began = time.perf_counter()
-        model.predict(probe, batch_size=16)
-        self.pair_s = (time.perf_counter() - began) / len(probe)
+        took = []
+        while len(took) < tries and (not took or min(took) > SLOW_PAIR):
+            began = time.perf_counter()
+            model.predict(probe, batch_size=16)
+            took.append((time.perf_counter() - began) / len(probe))
+        self.pair_s = min(took)
 
     def _publish(self, model, backend):
         self.backend, self.measured = backend, time.time()
