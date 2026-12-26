@@ -867,14 +867,14 @@ def fix(result: Dict[str, Any]) -> List[str]:
             done.append('recalld:fail')
     if 'ko' in wants:
         try:
-            r = subprocess.run([sys.executable, str(BIN / 'sb_fts_ko.py'), 'build'], cwd=str(BIN), timeout=900,
+            r = subprocess.run([sb_config.python_exe(), str(BIN / 'sb_fts_ko.py'), 'build'], cwd=str(BIN), timeout=900,
                                capture_output=True, env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
             done.append('ko-index:' + ('ok' if r.returncode == 0 else 'exit {}'.format(r.returncode)))
         except Exception:  # noqa: BLE001
             done.append('ko-index:fail')
     if 'nightly' in wants and (result.get('nightly') or {}).get('age_days', 0) > NIGHTLY_MAX_AGE_DAYS:
         try:   # 놓친 야간 배치를 지금 백그라운드로 — 잠금이 있어 중복 실행되지 않는다
-            subprocess.Popen([sys.executable, str(BIN / 'nightly.py')], cwd=str(BIN), **_detached())
+            subprocess.Popen([sb_config.python_exe(), str(BIN / 'nightly.py')], cwd=str(BIN), **_detached())
             done.append('nightly:started')
         except Exception:  # noqa: BLE001
             done.append('nightly:fail')
@@ -913,7 +913,7 @@ def warning_line(result: Dict[str, Any]) -> str:
 
 def spawn_fix() -> None:
     try:
-        subprocess.Popen([sys.executable, str(BIN / 'sb_health.py'), '--fix', '--quiet', '--startup'],
+        subprocess.Popen([sb_config.python_exe(), str(BIN / 'sb_health.py'), '--fix', '--quiet', '--startup'],
                          cwd=str(BIN), **_detached())
     except Exception:  # noqa: BLE001
         pass

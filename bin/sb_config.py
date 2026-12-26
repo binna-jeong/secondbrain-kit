@@ -18,6 +18,15 @@ from pathlib import Path
 
 IS_WINDOWS = os.name == 'nt'
 
+# 윈도우에서는 venv 의 python.exe(진짜 파이썬을 한 번 더 띄우는 껍데기)를 거치지 않고 기본 파이썬으로 키트를 바로 띄울 수 있다. 그때 명령에
+# -X sb_python=<venv 파이썬> 이 붙는다(설치기 base_python_argv). 기본 파이썬은 venv 의 패키지를 모르므로 맨 뒤에 붙여, 선택 패키지
+# (SB_BRIEFING_SELECT=relevance 의 kiwipiepy 등)가 안 보여 결과가 달라지는 일이 없게 한다. 앞은 표준 라이브러리 그대로다.
+_VENV_PYTHON = getattr(sys, '_xoptions', {}).get('sb_python')
+if not isinstance(_VENV_PYTHON, str):
+    _VENV_PYTHON = ''
+if _VENV_PYTHON and sys.prefix == sys.base_prefix:
+    sys.path.append(str(Path(_VENV_PYTHON).parent.parent / 'Lib' / 'site-packages'))
+
 if IS_WINDOWS:
     # 파이프로 연결된 stdout/stderr 는 코드페이지(cp949 등)로 인코딩된다 — '—'·이모지 한 글자에
     # UnicodeEncodeError 로 CLI 가 통째로 죽지 않게, 인코딩은 그대로 두고 표현 못 하는 글자만 \uXXXX 로 바꾼다
@@ -106,7 +115,31 @@ def llm_model() -> str:
 
 
 def python_exe() -> str:
-    return sys.executable
+    """키트 스크립트를 자식으로 띄울 파이썬(venv). 훅이 닿는 코드는 sys.executable 을 바로 쓰지 않는다 — 기본 파이썬으로 뜬 프로세스에서는
+    그것이 venv 가 아니라서, 형태소 분석기·numpy 없는 회수 서버가 떠 포트를 차지한다."""
+    return _VENV_PYTHON or sys.executable
+
+
+def git_exe() -> str:
+    """git 실행 파일. Git Bash 를 거친 훅은 PATH 맨 앞의 mingw64/bin/git.exe 를 바로 썼다. 셸 없이 뜬 윈도우 훅은 진짜 git 을 한 번 더
+    띄우는 cmd/git.exe 를 찾고(회수 훅의 git 제한은 1초다), Git 을 'Git Bash 에서만 쓰기'로 깐 PC 에서는 아예 못 찾아 scope 가 달라진다.
+    그래서 bash 가 고르던 그 파일을 찾는다. 못 찾으면 예전처럼 이름만 돌려준다."""
+    if not IS_WINDOWS:
+        return 'git'
+    found = shutil.which('git.exe') or ''
+    if not os.path.isabs(found):   # 윈도우의 which 는 현재 폴더(작업 중인 저장소)부터 본다
+        found = ''
+    env = os.environ.get
+    bash = Path(env('CLAUDE_CODE_GIT_BASH_PATH') or '')   # Claude Code 가 PATH 에 git 이 없을 때 쓰는 설정: <Git>/bin/bash.exe
+    roots = [Path(found).parent.parent] if found else \
+        [bash.parent.parent, bash.parent.parent.parent] + \
+        [Path(env(v) or '') / sub / 'Git' for v, sub in (('ProgramFiles', ''), ('ProgramFiles(x86)', ''), ('LOCALAPPDATA', 'Programs'))]
+    for root in roots:
+        for arch in ('mingw64', 'clangarm64', 'mingw32'):
+            exe = root / arch / 'bin' / 'git.exe'
+            if exe.is_absolute() and exe.is_file():
+                return str(exe)
+    return found or 'git'
 
 
 def path_list_sep() -> str:
