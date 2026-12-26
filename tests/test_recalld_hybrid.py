@@ -189,6 +189,235 @@ class RerankBudgetTests(unittest.TestCase):
         self.assertEqual(len(model.threads), 1)
 
 
+class LeanLoadTests(unittest.TestCase):
+    """OpenVINO 변환본이 온전하고 그래픽 장치가 있으면 torch 없이 싣는다. 그 밖은 모두 예전 길이고, 실패한 이유를 남긴다.
+    torch·transformers·openvino 가 없는 PC 에서도 돈다(가짜 모듈)."""
+
+    FILES = ('model.xml', 'model.bin')
+
+    def setUp(self) -> None:
+        import types
+        import numpy  # noqa: F401 — sys.platform 을 바꾸기 전에 읽어 둔다
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.snapshot = Path(tmp.name) / 'hub' / 'abcdef0123456789'
+        self.snapshot.mkdir(parents=True)
+        (self.snapshot / 'config.json').write_text('{"pad_token_id": 7}', encoding='utf-8')
+        (self.snapshot / 'tokenizer_config.json').write_text('{"pad_token": "<pad>"}', encoding='utf-8')
+        self.out = Path(tmp.name) / 'home' / 'models' / 'nlpai-lab--KURE-Reranker-nano' / 'openvino-abcdef012345'
+        self.out.mkdir(parents=True)
+        for name in self.FILES:
+            (self.out / name).write_bytes(b'x')
+        self.calls = calls = []   # 무엇을 어떤 순서로 실었나
+
+        class Tokenizer:
+            truncation, padding = {'direction': 'left'}, {'direction': 'left'}
+
+            @staticmethod
+            def from_file(path):
+                calls.append('tokenizer')
+                return Tokenizer()
+
+            def token_to_id(self, token):
+                return {'<pad>': 7}.get(token)
+
+            def enable_truncation(self, max_length, **kw):
+                self.cut = dict(kw, max_length=max_length)
+
+            def enable_padding(self, **kw):
+                self.fill = kw
+
+            def encode_batch(self, pairs):
+                ids = [[len(q), len(t)] + [self.fill['pad_id']] * 2 for q, t in pairs]
+                return [types.SimpleNamespace(ids=row, attention_mask=[1, 1, 0, 0]) for row in ids]
+
+        class Graph:
+            inputs = [types.SimpleNamespace(get_any_name=lambda n=n: n) for n in ('input_ids', 'attention_mask')]
+
+            def reshape(self, shapes):
+                calls.append(('reshape', shapes))
+
+        class Core:
+            available_devices = ['CPU', 'GPU']
+
+            def read_model(self, path):
+                calls.append(('read', path))
+                return Graph()
+
+            def compile_model(self, model, device, props):
+                assert sb_recalld.Reranker.predict_lock.locked()   # 생성부터 측정까지 한 잠금 안에서
+                calls.append(('compile', device, props))
+                return lambda x: [x[0][:, 0] * 1.0 + x[1].sum(1)]
+
+        class Encoder:   # 예전 길의 torch CPU 재순위기
+            def __init__(self, *a, **kw):
+                calls.append('torch-cpu')
+
+            def predict(self, pairs, batch_size=16):
+                return [0.0] * len(pairs)
+        mps = types.SimpleNamespace(is_available=lambda: False)
+        self.torch = {'torch': types.SimpleNamespace(backends=types.SimpleNamespace(mps=mps), set_num_threads=lambda n: None),
+                      'sentence_transformers': types.SimpleNamespace(CrossEncoder=Encoder)}
+        self.modules = {'openvino': types.SimpleNamespace(Core=Core), 'tokenizers': types.SimpleNamespace(Tokenizer=Tokenizer),
+                        'huggingface_hub': types.SimpleNamespace(
+                            try_to_load_from_cache=lambda repo, name: str(self.snapshot / name)),
+                        'torch': None, 'sentence_transformers': None, 'transformers': None}   # None = import 하면 ImportError
+        for p in (patch.dict(sys.modules, self.modules), patch.dict(os.environ, {'SB_HOME': str(Path(tmp.name) / 'home')}),
+                  patch.object(sys, 'platform', 'linux' if sys.platform == 'darwin' else sys.platform),
+                  patch.object(sb_recalld, 'RERANK_DEVICE', 'auto'),
+                  patch.object(sb_recalld, 'RERANK_MAXLEN', 0),
+                  patch.object(sb_recalld, 'RERANK_MODEL', 'nlpai-lab/KURE-Reranker-nano')):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def load(self):
+        import io
+        r = sb_recalld.Reranker.__new__(sb_recalld.Reranker)
+        r.model = r.error = r.backend = r.pair_s = None
+        with patch.object(sys, 'stderr', io.StringIO()) as err:
+            r._load()
+        return r, [line for line in err.getvalue().splitlines() if line]
+
+    def with_torch(self):
+        """예전 길로 갔는지 보려고 torch 가 있는 척한다. OpenVINO 재순위기는 lean 인지만 적는다."""
+        calls = self.calls
+
+        class OpenVino:
+            fail = ()
+
+            def __init__(self, device, max_length, lean=False):
+                calls.append('lean' if lean else 'openvino')
+                self.lean = lean
+                if lean and 'init' in OpenVino.fail:
+                    raise RuntimeError('Exception from core.cpp:\ncompile failed\n')   # OpenVINO 오류는 여러 줄이다
+
+            def predict(self, pairs, batch_size=16):
+                if self.lean and 'predict' in OpenVino.fail:
+                    raise RuntimeError('device lost')
+                return [0.0] * len(pairs)
+        for p in (patch.dict(sys.modules, self.torch), patch.object(sb_recalld, '_OpenVinoReranker', OpenVino)):
+            p.start()
+            self.addCleanup(p.stop)
+        return OpenVino
+
+    def test_complete_conversion_loads_without_torch(self) -> None:
+        import numpy as np
+        r, err = self.load()
+        self.assertEqual((r.error, r.backend, err), (None, 'openvino-GPU', []))
+        self.assertGreater(r.pair_s, 0)
+        self.assertGreater(r.measured, 0)
+        cache = str(self.out.parent / 'openvino-cache')
+        self.assertEqual(self.calls, [
+            'tokenizer', ('read', str(self.out / 'model.xml')),
+            ('reshape', {'input_ids': [-1, 256], 'attention_mask': [-1, 256]}),
+            ('compile', 'GPU', {'PERFORMANCE_HINT': 'LATENCY', 'CACHE_DIR': cache})])   # 컴파일 캐시를 예전 길과 함께 쓴다
+        ids, mask = r.model._encode([('질의', '문서 하나'), ('질의', '')])
+        self.assertEqual((ids.tolist(), ids.dtype, mask.dtype), ([[2, 5, 7, 7], [2, 0, 7, 7]], np.int64, np.int64))
+        self.assertEqual(list(r.model.predict([('질의', '문서 하나')])), [4.0])
+
+    def test_openvino_scores_in_small_batches_in_order(self) -> None:
+        import numpy as np
+        r, _ = self.load()
+        sizes, buffer = [], np.zeros(64)
+
+        def compiled(x):   # OpenVINO 처럼 출력 자리를 다시 쓴다 — 베껴 두지 않으면 앞 조각 점수가 덮인다
+            sizes.append((len(x[0]), len(x[1])))
+            buffer[:len(x[0])] = x[0][:, 1]
+            return [buffer[:len(x[0])]]
+        r.model.compiled = compiled
+        scores = r.model.predict([('질의', '가' * n) for n in range(23)])
+        self.assertEqual(sizes, [(10, 10), (10, 10), (3, 3)])
+        self.assertEqual(scores.tolist(), [float(n) for n in range(23)])
+
+    def test_model_is_hidden_until_measured(self) -> None:
+        seen, original = [], sb_recalld._OpenVinoReranker.predict
+        r = sb_recalld.Reranker.__new__(sb_recalld.Reranker)
+        r.model = r.error = r.backend = r.pair_s = None
+        with patch.object(sb_recalld._OpenVinoReranker, 'predict',
+                          lambda m, pairs, batch_size=16: (seen.append(r.model), original(m, pairs))[1]):
+            r._load()
+        self.assertEqual(seen, [None, None])
+        self.assertIsNotNone(r.model)
+
+    def test_slow_probe_during_startup_is_measured_again(self) -> None:
+        # 기동 중 다른 일에 밀려 느리게 잰 값으로 재순위가 줄거나 10분간 꺼지면 안 된다. (시작, 끝) 시각을 정해 준다.
+        for clock, pair_s, retry_now in (((0, .08), .04, False),                            # 평소에는 한 번만 잰다
+                                         ((0, 2, 5, 5.5, 6, 6.08), .04, False),            # 느리면 다시 재어 가장 빠른 값
+                                         ((0, 2, 3, 6, 7, 9, 10, 12, 13, 15), 1.0, True)):  # 끝내 느리면 다음 요청 때 바로 다시
+            with self.subTest(clock=clock), patch.object(sb_recalld.time, 'perf_counter', side_effect=clock):
+                r, err = self.load()
+                self.assertAlmostEqual(r.pair_s, pair_s)
+                self.assertEqual((r.backend, err, r.measured == 0.0), ('openvino-GPU', [], retry_now))
+
+    def test_incomplete_conversion_goes_the_old_way(self) -> None:
+        self.with_torch()
+        for name in self.FILES:
+            for broken in ('missing', 'empty'):
+                with self.subTest(file=name, broken=broken):
+                    self.calls.clear()
+                    (self.out / name).unlink()
+                    if broken == 'empty':
+                        (self.out / name).write_bytes(b'')
+                    r, _ = self.load()
+                    self.assertEqual((self.calls, r.backend, r.error), (['openvino'], 'openvino-GPU', None))
+                    (self.out / name).write_bytes(b'x')
+
+    def test_other_setups_go_the_old_way_silently(self) -> None:
+        self.with_torch()
+        cases = {'mac': (patch.object(sys, 'platform', 'darwin'), 'openvino'),
+                 'torch by setting': (patch.object(sb_recalld, 'RERANK_DEVICE', 'torch'), 'torch-cpu'),
+                 'no gpu': (patch.object(self.modules['openvino'].Core, 'available_devices', ['CPU']), 'torch-cpu'),
+                 'model not checked': (patch.object(sb_recalld, 'RERANK_MODEL', 'demo/other-reranker'), 'openvino'),
+                 'no model cache': (patch.object(self.modules['huggingface_hub'], 'try_to_load_from_cache',
+                                                 lambda repo, name: None), 'openvino')}
+        for name, (change, expected) in cases.items():
+            with self.subTest(name), change:
+                self.calls.clear()
+                r, err = self.load()
+                self.assertEqual((self.calls, err), ([expected], []))
+                self.assertIsNotNone(r.model)
+
+    def test_failure_falls_back_and_says_why(self) -> None:
+        model = self.with_torch()
+        for where, why in (('init', 'compile failed'), ('predict', 'device lost')):
+            with self.subTest(where):
+                self.calls.clear()
+                model.fail = (where,)
+                r, err = self.load()
+                self.assertEqual(self.calls, ['lean', 'openvino'])     # 재순위가 조용히 꺼지지 않는다
+                self.assertEqual((r.backend, r.error, r.model.lean), ('openvino-GPU', None, False))
+                self.assertEqual(len(err), 1)
+                self.assertIn(why, err[0])
+                self.assertFalse(sb_recalld.Reranker.predict_lock.locked())
+
+    def test_missing_package_falls_back_and_says_why(self) -> None:
+        real, fake = sb_recalld._OpenVinoReranker, self.with_torch()
+        for package in ('tokenizers', 'huggingface_hub'):
+            with self.subTest(package), patch.dict(sys.modules, {package: None}):
+                self.calls.clear()
+                with patch.object(sb_recalld, '_OpenVinoReranker', lambda device, n, lean=False: (real if lean else fake)(device, n, lean)):
+                    r, err = self.load()
+                self.assertEqual((self.calls[-1], r.backend, len(err)), ('openvino', 'openvino-GPU', 1))
+                self.assertIn(package, err[0])
+
+    def test_padding_and_truncation_come_from_the_model_files(self) -> None:
+        def write(name, **conf):
+            (self.snapshot / name).write_text(json.dumps(conf), encoding='utf-8')
+        tok = sb_recalld._file_tokenizer(self.snapshot, 64)
+        self.assertEqual(tok.fill, {'length': 64, 'pad_id': 7, 'pad_token': '<pad>', 'direction': 'left'})   # tokenizer.json 의 방향
+        self.assertEqual(tok.cut, {'max_length': 64, 'strategy': 'longest_first', 'direction': 'left'})
+        write('tokenizer_config.json', pad_token={'content': '<pad>'}, padding_side='right', truncation_side='right')
+        tok = sb_recalld._file_tokenizer(self.snapshot, 64)
+        self.assertEqual((tok.fill['direction'], tok.cut['direction']), ('right', 'right'))   # tokenizer_config.json 이 우선
+        write('config.json', pad_token_id=8)          # 서로 어긋나면 짐작하지 않는다
+        self.assertRaises(ValueError, sb_recalld._file_tokenizer, self.snapshot, 64)
+        write('config.json', pad_token_id=7)
+        write('tokenizer_config.json', pad_token='<none>')
+        self.assertRaises(ValueError, sb_recalld._file_tokenizer, self.snapshot, 64)
+        write('tokenizer_config.json')
+        self.assertRaises(KeyError, sb_recalld._file_tokenizer, self.snapshot, 64)
+
+
 class TextsTests(unittest.TestCase):
     def test_texts_includes_facts_and_bounds_json_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
