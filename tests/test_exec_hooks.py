@@ -33,7 +33,7 @@ HOOKS = {'SessionStart': 'session_context', 'UserPromptSubmit': 'sb_recall', 'Po
          'PreToolUse': 'recall_gate', 'Stop': 'recall_gate', 'SubagentStart': 'recall_gate'}
 # 훅이 닿는 모듈이 함수 안에서만 부르는 외부 패키지. 대부분 회수 서버·배치에서만 불리고, 없으면 되돌아가는 길이 있다.
 LAZY_EXTERNAL = {
-    'sb_recalld': {'chromadb', 'huggingface_hub', 'numpy', 'openvino', 'sentence_transformers', 'torch', 'transformers'},
+    'sb_recalld': {'chromadb', 'huggingface_hub', 'numpy', 'openvino', 'sentence_transformers', 'tokenizers', 'torch', 'transformers'},
     'sb_native_vectors': {'numpy', 'onnxruntime', 'tokenizers'}, 'sb_intent': {'chromadb', 'numpy'},
     'sb_search': {'chromadb', 'numpy', 'sentence_transformers', 'torch'}, 'sb_embedding': {'chromadb', 'sentence_transformers'},
     'sb_pii_sweep': {'chromadb'}, 'sb_fts_ko': {'kiwipiepy'}}
