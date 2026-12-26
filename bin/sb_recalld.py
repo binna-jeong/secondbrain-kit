@@ -252,6 +252,7 @@ RERANK_DEVICE = os.environ.get('SB_RECALLD_RERANK_DEVICE', 'auto')   # auto | to
 # torch 없이 실어도 입력이 같은 것을 확인한 모델(2026-12-26, transformers 5.26·tokenizers 0.23). transformers 는 모델에 따라
 # tokenizer.json 을 그대로 쓰지 않고 토크나이저를 새로 만든다 — 확인하지 않은 모델은 지금까지처럼 transformers 로 싣는다.
 LEAN_MODELS = ('nlpai-lab/KURE-Reranker-nano',)
+OV_BATCH = 10   # OpenVINO 한 번에 넣는 쌍. 30쌍을 한꺼번에 넣을 때보다 메모리가 190MB 적고 시간·점수는 같다(2026-12-26)
 RERANK_REMEASURE = 600.0   # 예산 부족으로 건너뛴 뒤 이 간격마다 뒤에서 다시 잰다(전원 연결 등으로 빨라졌는지)
 # 응답 마감(2026-12-05). 훅은 서버 답을 SB_RECALLD_TIMEOUT(5초) 기다린다. 키워드 자리 대기(FTS_WAIT 3초)와 재순위 대기(예산의 2배)가
 # 겹치면 7초를 넘길 수 있어, 재순위는 이 마감(훅 대기보다 1초 앞)까지 남은 시간만 쓴다.
@@ -544,8 +545,10 @@ class _OpenVinoReranker:
         return [enc['input_ids'].astype('int64'), enc['attention_mask'].astype('int64')]
 
     def predict(self, pairs, batch_size=16):
-        out = self.compiled(self._encode(pairs))
-        return self.np.asarray(out[0]).reshape(-1)
+        ids, mask = self._encode(pairs)
+        # 출력은 다음 계산이 같은 자리를 다시 쓸 수 있어 조각마다 베껴 둔다
+        return self.np.concatenate([self.np.asarray(self.compiled([ids[i:i + OV_BATCH], mask[i:i + OV_BATCH]])[0]).reshape(-1).copy()
+                                    for i in range(0, len(ids), OV_BATCH)])
 
 
 class Reranker:

@@ -315,6 +315,20 @@ class LeanLoadTests(unittest.TestCase):
         self.assertEqual((ids.tolist(), ids.dtype, mask.dtype), ([[2, 5, 7, 7], [2, 0, 7, 7]], np.int64, np.int64))
         self.assertEqual(list(r.model.predict([('질의', '문서 하나')])), [4.0])
 
+    def test_openvino_scores_in_small_batches_in_order(self) -> None:
+        import numpy as np
+        r, _ = self.load()
+        sizes, buffer = [], np.zeros(64)
+
+        def compiled(x):   # OpenVINO 처럼 출력 자리를 다시 쓴다 — 베껴 두지 않으면 앞 조각 점수가 덮인다
+            sizes.append((len(x[0]), len(x[1])))
+            buffer[:len(x[0])] = x[0][:, 1]
+            return [buffer[:len(x[0])]]
+        r.model.compiled = compiled
+        scores = r.model.predict([('질의', '가' * n) for n in range(23)])
+        self.assertEqual(sizes, [(10, 10), (10, 10), (3, 3)])
+        self.assertEqual(scores.tolist(), [float(n) for n in range(23)])
+
     def test_model_is_hidden_until_measured(self) -> None:
         seen, original = [], sb_recalld._OpenVinoReranker.predict
         r = sb_recalld.Reranker.__new__(sb_recalld.Reranker)
