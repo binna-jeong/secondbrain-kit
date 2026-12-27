@@ -72,6 +72,9 @@ class GateServerTest(unittest.TestCase):
                 test.recalls.append(q)
                 return {'items': [], 'gate': {}}
 
+            def sync(self):   # 유휴 감시 스레드가 1분마다 부른다
+                pass
+
         patch = mock.patch.object(sb_recalld, 'Engine', FakeEngine)
         patch.start()
         self.addCleanup(patch.stop)

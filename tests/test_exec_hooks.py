@@ -225,6 +225,7 @@ class ExecInstallTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         os.environ.pop('SB_HOOK_EXEC', None)
+        os.environ['SB_GATE_HTTP'] = '0'   # 여기서는 명령 훅의 형식만 본다 — 켜 두면 회수 서버가 떠 있는지에 따라 세 이벤트가 HTTP 훅이 된다
 
     def cfg(self, home):
         (self.venv / 'pyvenv.cfg').write_text('home = %s\nimplementation = CPython\nversion_info = 3.12.1\n' % home, encoding='utf-8')
@@ -269,6 +270,30 @@ class ExecInstallTest(unittest.TestCase):
             self.assertEqual(self.install({}), want)
         (self.venv / 'Scripts' / 'python.exe').unlink()
         self.assertEqual(self.install({}), want)
+
+    def test_http_gate_and_exec_form_together(self):
+        # 새 설치의 기본 모습: 게이트 세 이벤트는 HTTP 훅, 나머지는 exec 형식. 다시 설치해도 쌓이지 않고, 제거하면 둘 다 없어진다
+        gate = {'PreToolUse', 'Stop', 'SubagentStart'}
+        shell, user = self.shell_form(), {'type': 'command', 'command': 'node', 'args': ['mine.js']}
+        shell['UserPromptSubmit'][0]['hooks'][0].update({'timeout': 60, 'async': True})
+        shell['Stop'].append({'hooks': [user]})
+        self.version = max(inst.MIN_CLAUDE_FOR_HTTP_HOOK, inst.MIN_CLAUDE_FOR_EXEC_HOOK, self.version)
+        import sb_health
+        keep = {k: v for k, v in os.environ.items() if not k.upper().startswith('SB_') and 'PROXY' not in k.upper()}
+        with mock.patch.dict(os.environ, keep, clear=True), mock.patch.object(sb_health, 'gate_server_state', return_value='off'):
+            hooks = self.install({'hooks': shell})
+            self.assertEqual(self.install(), hooks)
+        self.assertIn(('Stop', user), self.flat(hooks))
+        got = [(e, h) for e, h in self.flat(hooks) if h != user]
+        self.assertEqual(sorted(e for e, _ in got), sorted(HOOKS))
+        for event, h in got:
+            if event in gate:
+                self.assertTrue(inst._is_our_gate_url(h), event)
+                self.assertNotIn('args', h)
+            else:
+                self.assertEqual((h['type'], h['command']), ('command', str(self.base / 'python.exe')), event)
+        self.assertEqual({k: dict(got)['UserPromptSubmit'].get(k) for k in ('timeout', 'async')}, {'timeout': 60, 'async': True})
+        self.assertEqual(inst._strip_ours(hooks), {'Stop': [{'hooks': [user]}]})
 
     def test_unusable_base_python_falls_back_to_venv_python(self):
         vpy = str(self.venv / 'Scripts' / 'python.exe')
