@@ -763,6 +763,48 @@ def rules(args, tools) -> None:
 
 
 # ── 9 sb 명령 ───────────────────────────────────────────────────────
+# 윈도우 venv 의 python.exe 는 진짜 파이썬을 한 번 더 띄우고 끝날 때까지 기다리는 껍데기다. 실행 파일이 껍데기와 똑같이 pyvenv.cfg 의 home 을
+# 읽어 그 파이썬을 바로 띄운다. __PYVENV_LAUNCHER__ 는 껍데기가 진짜 파이썬에 venv 를 알려 줄 때 쓰는 변수라, sys.executable·prefix·path 가
+# 껍데기를 거친 것과 같고(하위 명령을 외부 패키지 유무로 나눌 필요가 없다) 파이썬이 읽고 나면 지워져 자식에게 남지 않는다.
+# home 을 설치 때 박아 두지 않는다: venv 를 다른 파이썬으로 다시 만들면 옛 실행 파일과 새 표준 라이브러리가 섞인다. home 에 파이썬이 없으면
+# 지금까지처럼 venv 의 python.exe 로 간다. sb.cmd 는 바꾸지 않는다: PowerShell 에서는 남은 시간의 절반 이상이 cmd.exe 라 이득이 작고 흔들렸다.
+WIN_SB_SH = """:
+# 첫 줄은 ':' 만 둔다: Git Bash 는 이런 글도 실행 파일로 보고, #! 와 달리 sh.exe 를 새로 띄우지 않고 그 자리에서 돌린다.
+# pyvenv.cfg 의 줄 끝은 만든 도구마다 다르다(uv 는 LF, python -m venv 는 CRLF).
+export PYTHONIOENCODING=utf-8
+sbkit_v="{venv}"
+if [ -x "$sbkit_v/Scripts/python.exe" ] && while IFS=' ' read -r sbkit_k sbkit_e sbkit_h; do [ "$sbkit_k" = home ] && break; done < "$sbkit_v/pyvenv.cfg" && sbkit_h=${sbkit_h%$'\\r'} && [ -x "$sbkit_h/python.exe" ]; then
+  export __PYVENV_LAUNCHER__="{shim}"
+  exec "$sbkit_h/python.exe" "{script}" "$@"
+fi
+exec "$sbkit_v/Scripts/python.exe" "{script}" "$@"
+"""
+
+
+def venv_without_shim() -> bool:
+    """venv 껍데기 없이 띄워도 똑같은 venv 로 뜨는가. __PYVENV_LAUNCHER__ 는 문서에 없는 CPython 내부 약속이라 실제로 돌려 견준다."""
+    code = 'import json, sys; print(json.dumps([sys._base_executable, sys.executable, sys.prefix, sys.path]))'
+    opts = {'stdin': subprocess.DEVNULL, 'capture_output': True, 'timeout': 60}
+    try:
+        shim = subprocess.run([str(VPY), '-c', code], **opts)
+        base = json.loads(shim.stdout)[0]
+        direct = subprocess.run([base, '-c', code], env={**os.environ, '__PYVENV_LAUNCHER__': str(VPY)}, **opts)
+    except (OSError, ValueError, LookupError, TypeError, subprocess.SubprocessError):
+        return False
+    return shim.returncode == direct.returncode == 0 and shim.stdout == direct.stdout and 'windowsapps' not in base.lower()
+
+
+def win_launchers(direct: bool) -> dict:
+    """윈도우의 sb 실행 파일 {이름: 글}. direct=False 면 Git Bash 용(sb)도 지금까지처럼 venv 의 python.exe 를 띄운다."""
+    script = KIT / 'bin' / 'sb.py'
+    sh = '#!/bin/sh\nexport PYTHONIOENCODING=utf-8\nexec "%s" "%s" "$@"\n' % (Path(VPY).as_posix(), script.as_posix())
+    if direct:
+        sh = WIN_SB_SH
+        for k, v in (('venv', VPY.parents[1].as_posix()), ('shim', VPY), ('script', script.as_posix())):   # 경로에 든 $ ` " 가 셸에서 풀리지 않게 한다
+            sh = sh.replace('{%s}' % k, re.sub(r'([\\$`"])', r'\\\1', str(v)))
+    return {'sb.cmd': '@echo off\r\n"%s" "%s" %%*\r\n' % (VPY, script), 'sb': sh}
+
+
 def sb_launcher() -> None:
     say('\n[9] sb 명령')
     bindir = SB_HOME / 'bin'
@@ -771,10 +813,9 @@ def sb_launcher() -> None:
         return
     bindir.mkdir(parents=True, exist_ok=True)
     if IS_WIN:
-        (bindir / 'sb.cmd').write_text('@echo off\r\n"%s" "%s" %%*\r\n' % (VPY, KIT / 'bin' / 'sb.py'), encoding='utf-8')
         # Git Bash(Claude Code 의 Bash 도구)는 .cmd 를 `sb` 로 못 부른다 — sh 런처를 같이 둔다.
-        (bindir / 'sb').write_text('#!/bin/sh\nexport PYTHONIOENCODING=utf-8\nexec "%s" "%s" "$@"\n'
-                                   % (Path(VPY).as_posix(), (KIT / 'bin' / 'sb.py').as_posix()), encoding='utf-8', newline='\n')
+        for name, text in win_launchers(venv_without_shim()).items():
+            (bindir / name).write_text(text, encoding='utf-8', newline='')
         user_path = subprocess.run(['powershell', '-NoProfile', '-c',
                                     "[Environment]::GetEnvironmentVariable('Path','User')"],
                                    text=True, capture_output=True).stdout.strip()
