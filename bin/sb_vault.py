@@ -408,7 +408,7 @@ def refine_names(projects: List[Dict[str, Any]], llm: Optional[str] = None) -> D
     req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json',
                                                           **({'Authorization': 'Bearer ' + key} if key else {})})
     try:
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(sb_config.local(req), timeout=60) as r:
             text = json.loads(r.read().decode('utf-8'))['choices'][0]['message']['content']
         info['calls'] = 1
         names = json.loads(re.search(r'\[.*\]', text, re.S).group(0))

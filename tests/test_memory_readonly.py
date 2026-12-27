@@ -6,6 +6,7 @@
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -30,6 +31,7 @@ def tree_snapshot(root: Path):
 class ReadonlyBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-readonly-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = self.tmp / 'home'; self.home.mkdir()
         self.db = self.tmp / 'state.db'
         self.marker = Path('/tmp/sb-readonly-pwned')

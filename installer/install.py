@@ -234,7 +234,7 @@ def ensure_ollama_running(exe: str) -> None:
 
     def up() -> bool:
         try:
-            urllib.request.urlopen('http://127.0.0.1:11434/api/tags', timeout=2).close()
+            urllib.request.urlopen(sb_config.local('http://127.0.0.1:11434/api/tags'), timeout=2).close()
             return True
         except Exception:
             return False
@@ -398,7 +398,7 @@ def ollama_num_batch(model: str):
     try:
         req = urllib.request.Request('http://127.0.0.1:11434/api/show', data=json.dumps({'model': model}).encode(),
                                      headers={'Content-Type': 'application/json'})
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(sb_config.local(req), timeout=10) as r:
             params = json.loads(r.read().decode('utf-8')).get('parameters') or ''
     except Exception:
         return None
@@ -540,7 +540,7 @@ def worker_alive() -> bool:
     import urllib.request
     import sb_config
     try:
-        with urllib.request.urlopen(sb_config.worker_base_url() + '/api/health', timeout=2):
+        with urllib.request.urlopen(sb_config.local(sb_config.worker_base_url() + '/api/health'), timeout=2):
             return True
     except Exception:
         return False
@@ -992,7 +992,14 @@ def win_launchers(direct: bool) -> dict:
         sh = WIN_SB_SH
         for k, v in (('venv', VPY.parents[1].as_posix()), ('shim', VPY), ('script', script.as_posix())):   # 경로에 든 $ ` " 가 셸에서 풀리지 않게 한다
             sh = sh.replace('{%s}' % k, re.sub(r'([\\$`"])', r'\\\1', str(v)))
-    return {'sb.cmd': '@echo off\r\n"%s" "%s" %%*\r\n' % (VPY, script), 'sb': sh}
+    out = {'sb.cmd': '@echo off\r\n"%s" "%s" %%*\r\n' % (VPY, script), 'sb': sh}
+    if not out['sb.cmd'].isascii():
+        # cmd.exe 는 .cmd 를 콘솔 코드페이지(한국어 윈도우는 949)로 읽어, UTF-8 로 적은 한글 경로를 못 찾는다. 코드페이지는 창마다 달라 맞춰 적을 수도 없다.
+        # 그래서 글에는 자기 폴더(%~dp0)에서 가는 길만 두고, 키트 경로는 파이썬이 읽는 sb_run.py 에 아스키로 적는다.
+        out['sb.cmd'] = '@echo off\r\n"%%~dp0%s" "%%~dp0sb_run.py" %%*\r\n' % os.path.relpath(VPY, SB_HOME / 'bin')
+        out['sb_run.py'] = ('import os, runpy, sys\nscript = %s\nsys.argv[0], sys.path[0] = script, os.path.dirname(script)\n'
+                            "runpy.run_path(script, run_name='__main__')\n" % ascii(str(script)))
+    return out
 
 
 def sb_launcher() -> None:

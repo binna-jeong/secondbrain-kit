@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -35,6 +36,7 @@ OK_LINE = '[{d} 10:00:04.000] [INFO ] [WORKER] 정상 줄\n'
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-doctor-ld-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = self.tmp / 'home'
         self.cm = self.home / '.claude-mem'
         self.sbhome = self.home / '.secondbrain'

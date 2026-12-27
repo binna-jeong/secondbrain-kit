@@ -79,6 +79,32 @@ class WindowsLauncherTest(LauncherTest):
         for name, text in self.inst.win_launchers(direct).items():
             (self.bin / name).write_text(text, encoding='utf-8', newline='')
 
+    def test_korean_paths_in_cmd_and_powershell(self):
+        """cmd.exe 는 .cmd 를 콘솔 코드페이지로 읽는다. 한글 사용자 폴더에서는 어느 코드페이지에서도 sb 가 뜨지 않았다"""
+        home = self.root / '한글 사용자' / '.secondbrain'
+        subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(home / '.venv')], check=True, capture_output=True, timeout=120)
+        self.inst.SB_HOME, self.inst.VPY, self.inst.KIT = home, home / '.venv' / 'Scripts' / 'python.exe', self.root / '한글 키트'
+        shutil.copytree(self.kit, self.inst.KIT)
+        self.bin = home / 'bin'
+        self.bin.mkdir()
+        self.write()
+        self.assertTrue((self.bin / 'sb.cmd').read_bytes().isascii())
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ('PYTHONHOME', 'PYTHONPATH', '__PYVENV_LAUNCHER__')}
+        env.update(SB_TEST_BIN=str(self.bin), PYTHONUTF8='1')
+        runs = {'cmd %d' % page: 'cmd /d /c "chcp %d >nul & "%%SB_TEST_BIN%%\\sb.cmd" a "b c""' % page for page in (437, 949, 65001)}
+        runs['powershell'] = ['powershell', '-NoProfile', '-Command', '& "$env:SB_TEST_BIN\\sb.cmd" a "b c"; exit $LASTEXITCODE']
+        for name, cmd in runs.items():
+            with self.subTest(name):
+                r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=120)
+                self.assertEqual(r.returncode, 7, r.stderr)
+                who = json.loads(r.stdout)
+                self.assertEqual((Path(who[0]), who[3][0], who[4]), (self.inst.VPY, str(self.inst.KIT / 'bin'), ['a', 'b c']))
+
+    def test_ascii_paths_keep_the_same_sb_cmd(self):
+        files = self.inst.win_launchers(True)
+        self.assertEqual(files['sb.cmd'], '@echo off\r\n"%s" "%s" %%*\r\n' % (self.inst.VPY, self.kit / 'bin' / 'sb.py'))
+        self.assertEqual(set(files), {'sb', 'sb.cmd'})
+
     def shells(self):
         return {'cmd': 'cmd /d /c ""%s" %%s"' % (self.bin / 'sb.cmd'), 'bash': [git_bash(), '--noprofile', '--norc', '-c']}
 

@@ -1,6 +1,7 @@
 """V4 — sb_search --mode current/history/next/rules 계약: scope 선필터, legacy 호환, empty/degraded/unavailable/error 구분."""
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +22,7 @@ PY = sys.executable
 class SearchModeBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-search-mode-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = self.tmp / 'home'; (self.home / 'work' / 'alpha').mkdir(parents=True)
         (self.home / 'work' / 'beta').mkdir(); (self.home / 'a' / 'shared').mkdir(parents=True); (self.home / 'b' / 'shared').mkdir(parents=True)
         self.aliases = self.tmp / 'aliases.json'

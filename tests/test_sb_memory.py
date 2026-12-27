@@ -56,6 +56,45 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(timeout, 10)
         self.assertEqual(self.events()[0]['event'], 'saved')
 
+    def land(self, key='test:s1', obs_id=77):
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            db.execute('INSERT INTO observations VALUES (?, ?, ?)', (obs_id, 't', json.dumps({'dedup_key': key})))
+            db.commit()
+
+    def test_a_slow_worker_that_saved_is_not_reported_as_failed(self):
+        """워커가 저장은 했는데 10초 안에 답하지 못한 경우: 다시 보내지 않고 저장된 번호를 돌려준다"""
+        for exc in (TimeoutError('timed out'), memory.urllib.error.URLError(TimeoutError('timed out')), memory.HTTPException('cut')):
+            with self.subTest(exc=exc), contextlib.closing(sqlite3.connect(self.db)) as db:
+                db.execute('DELETE FROM observations')
+                db.commit()
+                self.post.reset_mock()
+
+                def post(*_args):
+                    self.land()
+                    raise exc
+                self.post.side_effect = post
+                self.assertEqual(memory.save_memory('text', 'title', 'project', self.prov), 77)
+                self.assertEqual(self.post.call_count, 1)
+                self.assertEqual({k: self.events()[-1][k] for k in ('event', 'id', 'confirmed')}, {'event': 'saved', 'id': 77, 'confirmed': 'db'})
+
+    def test_a_save_that_lands_just_after_the_last_try_is_found(self):
+        """2026-09-27: 세 번째 시간 초과로 '실패'라고 알린 2초 뒤에 저장됐다"""
+        self.post.side_effect = TimeoutError('timed out')
+        self.sleep.side_effect = lambda seconds: self.land() if self.post.call_count == 3 and self.sleep.call_count == 4 else None
+        self.assertEqual(memory.save_memory('text', 'title', 'project', self.prov), 77)
+
+    def test_no_answer_and_nothing_saved_says_it_is_safe_to_run_again(self):
+        self.post.side_effect = TimeoutError('timed out')
+        with self.assertRaisesRegex(RuntimeError, 'after 3 attempts .*safe'):
+            memory.save_memory('text', 'title', 'project', self.prov)
+        self.assertEqual((self.post.call_count, self.events()[-1]['event']), (3, 'failed'))
+
+    def test_refused_connection_does_not_wait_for_a_save(self):
+        self.post.side_effect = ConnectionRefusedError('off')
+        with self.assertRaisesRegex(RuntimeError, 'after 3 attempts$'):
+            memory.save_memory('text', 'title', 'project', self.prov)
+        self.assertEqual(self.sleep.call_count, 2)
+
     def test_invalid_responses_retry_then_fail(self):
         for response in [(500, '{"success":true,"id":1}'), (200, 'not json'),
                          (200, '{"success":false,"id":1}'), (200, '{"success":true}'),

@@ -242,6 +242,7 @@ def sweep_chroma(mask, dry_run=False):
 
 def _sweep_open(chroma, mask, alive, dry_run, cm):
     os.environ.setdefault('CHROMA_OPENAI_API_KEY', 'ollama')
+    sb_config.local_env()
     import chromadb
     from chromadb.config import Settings
     import sb_embedding
