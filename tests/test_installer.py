@@ -638,6 +638,69 @@ class SafetyTest(unittest.TestCase):
             self.assertEqual(json.loads(f.read_text(encoding='utf-8')), {'a': '한글'})
             self.assertEqual([x.name for x in Path(d).iterdir()], ['settings.json'])
 
+    def _write_while_locked(self, folder, refusals):
+        """윈도우에서 다른 프로그램이 파일을 잡아 교체가 refusals 번 거부되는 상황."""
+        f = Path(folder) / 'settings.json'
+        f.write_text('{"old": 1}', encoding='utf-8')
+        real, left = os.replace, [refusals]
+
+        def replace(src, dst):
+            if left[0]:
+                left[0] -= 1
+                raise PermissionError(13, 'access denied', str(dst))
+            real(src, dst)
+        with mock.patch.object(inst, 'DRY', False), mock.patch.object(inst, 'backup'), \
+                mock.patch.object(inst.sb_store.sb_config, 'IS_WINDOWS', True), \
+                mock.patch.object(inst.sb_store.time, 'sleep'), mock.patch.object(os, 'replace', replace):
+            inst.write_json(f, {'new': 2})
+        return f
+
+    def test_write_json_retries_while_another_program_holds_the_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self._write_while_locked(d, 5)
+            self.assertEqual(json.loads(f.read_text(encoding='utf-8')), {'new': 2})
+            self.assertEqual([x.name for x in Path(d).iterdir()], ['settings.json'])
+
+    def test_write_json_gives_up_without_touching_the_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(PermissionError):
+                self._write_while_locked(d, 10 ** 6)
+            self.assertEqual((Path(d) / 'settings.json').read_text(encoding='utf-8'), '{"old": 1}')
+            self.assertEqual([x.name for x in Path(d).iterdir()], ['settings.json'])   # 임시 파일도 남기지 않는다
+
+    def test_sb_cmd_keeps_plain_paths_and_stays_ascii(self):
+        with mock.patch.object(inst, 'SB_HOME', Path('/h')), mock.patch.object(inst, 'VPY', Path('/h/.venv/python')), mock.patch.object(inst, 'KIT', Path('/k')):
+            self.assertEqual(inst.win_cmd_files(), {'sb.cmd': '@echo off\r\n"%s" "%s" %%*\r\n' % (inst.VPY, Path('/k/bin/sb.py'))})
+        with mock.patch.object(inst, 'SB_HOME', Path('/한글')), mock.patch.object(inst, 'VPY', Path('/한글/.venv/python')), mock.patch.object(inst, 'KIT', Path('/키트')):
+            files = inst.win_cmd_files()
+            self.assertEqual(sorted(files), ['sb.cmd', 'sb_run.py'])
+            self.assertTrue(all(text.isascii() for text in files.values()))
+
+    @unittest.skipUnless(os.name == 'nt', '윈도우 sb.cmd')
+    def test_sb_cmd_runs_from_korean_paths(self):
+        """cmd.exe 는 .cmd 를 콘솔 코드페이지로 읽는다. 한글 사용자 폴더에서는 949·437 콘솔에서 sb 가 뜨지 않았다"""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            root = Path(d).resolve()
+            home, kit = root / '한글 사용자' / '.secondbrain', root / '한글 키트'
+            subprocess.run([sys.executable, '-m', 'venv', '--without-pip', str(home / '.venv')], check=True, capture_output=True, timeout=120)
+            (kit / 'bin').mkdir(parents=True)
+            (kit / 'bin' / 'sb.py').write_text('import json, sys\nprint(json.dumps([sys.executable, sys.path[0], sys.argv]))\nsys.exit(7)\n', encoding='utf-8')
+            (home / 'bin').mkdir()
+            with mock.patch.object(inst, 'SB_HOME', home), mock.patch.object(inst, 'VPY', home / '.venv' / 'Scripts' / 'python.exe'), \
+                    mock.patch.object(inst, 'KIT', kit):
+                want = [str(inst.VPY), str(kit / 'bin'), [str(kit / 'bin' / 'sb.py'), 'a', 'b c']]
+                for name, text in inst.win_cmd_files().items():
+                    (home / 'bin' / name).write_text(text, encoding='utf-8', newline='')
+            env = {k: v for k, v in os.environ.items() if k.upper() not in ('PYTHONHOME', 'PYTHONPATH', '__PYVENV_LAUNCHER__')}
+            env.update(SB_TEST_BIN=str(home / 'bin'), PYTHONUTF8='1')
+            runs = {'cmd %d' % page: 'cmd /d /c "chcp %d >nul & "%%SB_TEST_BIN%%\\sb.cmd" a "b c""' % page for page in (437, 949, 65001)}
+            runs['powershell'] = ['powershell', '-NoProfile', '-Command', '& "$env:SB_TEST_BIN\\sb.cmd" a "b c"; exit $LASTEXITCODE']
+            for name, cmd in runs.items():
+                with self.subTest(name):
+                    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=120)
+                    self.assertEqual(r.returncode, 7, r.stderr)
+                    self.assertEqual(json.loads(r.stdout), want)
+
     def test_dry_run_uninstall_runs_no_commands(self):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(inst, 'HOME', Path(d)), mock.patch.object(inst, 'DRY', True), \

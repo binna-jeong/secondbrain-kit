@@ -48,6 +48,7 @@ VPY = VENV / ('Scripts/python.exe' if IS_WIN else 'bin/python')
 CM_DIR = Path(os.environ.get('SB_CLAUDE_MEM_DIR') or HOME / '.claude-mem').expanduser()   # sb_config.claude_mem_dir 와 같은 규칙
 sys.path.insert(0, str(KIT / 'bin'))
 import sb_claude_mem  # noqa: E402  claude-mem 버전·chroma-mcp 워커 인자의 기준값(한 곳)
+import sb_store  # noqa: E402  윈도우에서 파일이 잠깐 잡혀 있을 때 다시 시도하는 교체
 
 CLAUDE_MEM_VERSION = os.environ.get('SBKIT_CLAUDE_MEM_VERSION', sb_claude_mem.RECOMMENDED)
 MARK_BEGIN = '<!-- secondbrain-kit:begin -->'
@@ -123,12 +124,18 @@ def write_json(path: Path, data: dict) -> None:
     except FileNotFoundError:
         mode = 0o600
     fd, tmp = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.sbkit-tmp', dir=str(path.parent))
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)  # 원자적 교체 — 중간에 끊겨도 반쪽 JSON 이 남지 않는다
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        # 원자적 교체 — 중간에 끊겨도 반쪽 JSON 이 남지 않는다. 윈도우에서는 ~/.claude 에 새 파일이 생기면 다른 프로그램이
+        # 0.1~0.2초 잡아 교체가 WinError 5 로 거부된다(2026-12-27, 12번 중 11번). 한 번에 포기하면 설치가 훅 단계에서 멈춘다.
+        sb_store._replace(tmp, str(path))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def py_cmd(script: str, *args: str) -> str:
@@ -817,6 +824,19 @@ def rules(args, tools) -> None:
 
 
 # ── 9 sb 명령 ───────────────────────────────────────────────────────
+def win_cmd_files() -> dict:
+    """PowerShell·cmd 용 sb 실행 파일 {이름: 글}."""
+    script = KIT / 'bin' / 'sb.py'
+    text = '@echo off\r\n"%s" "%s" %%*\r\n' % (VPY, script)
+    if text.isascii():
+        return {'sb.cmd': text}
+    # cmd.exe 는 .cmd 를 콘솔 코드페이지(한국어 윈도우는 949)로 읽어, UTF-8 로 적은 한글 경로를 못 찾는다. 코드페이지는 창마다 달라 맞춰 적을 수도 없다.
+    # 그래서 글에는 자기 폴더(%~dp0)에서 가는 길만 두고, 키트 경로는 파이썬이 읽는 sb_run.py 에 아스키로 적는다.
+    return {'sb.cmd': '@echo off\r\n"%%~dp0%s" "%%~dp0sb_run.py" %%*\r\n' % os.path.relpath(VPY, SB_HOME / 'bin'),
+            'sb_run.py': 'import os, runpy, sys\nscript = %s\nsys.argv[0], sys.path[0] = script, os.path.dirname(script)\n'
+                         "runpy.run_path(script, run_name='__main__')\n" % ascii(str(script))}
+
+
 def sb_launcher() -> None:
     say('\n[9] sb 명령')
     bindir = SB_HOME / 'bin'
@@ -825,7 +845,8 @@ def sb_launcher() -> None:
         return
     bindir.mkdir(parents=True, exist_ok=True)
     if IS_WIN:
-        (bindir / 'sb.cmd').write_text('@echo off\r\n"%s" "%s" %%*\r\n' % (VPY, KIT / 'bin' / 'sb.py'), encoding='utf-8')
+        for name, text in win_cmd_files().items():
+            (bindir / name).write_text(text, encoding='utf-8', newline='')
         # Git Bash(Claude Code 의 Bash 도구)는 .cmd 를 `sb` 로 못 부른다 — sh 런처를 같이 둔다.
         (bindir / 'sb').write_text('#!/bin/sh\nexport PYTHONIOENCODING=utf-8\nexec "%s" "%s" "$@"\n'
                                    % (Path(VPY).as_posix(), (KIT / 'bin' / 'sb.py').as_posix()), encoding='utf-8', newline='\n')
