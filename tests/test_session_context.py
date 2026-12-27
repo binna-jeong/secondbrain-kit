@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -210,6 +211,39 @@ class CorrectionBriefingTests(_HookHarness):
         self.assertIn('· 대조군 교정', text)
         for rule in ('다른 폴더', '하위 폴더', '오래된', '빈 cwd', '이미 알린'):
             self.assertNotIn(rule, text)
+
+    def notified_file(self, name, row, days_ago) -> Path:
+        self.state.mkdir(parents=True, exist_ok=True)
+        path = self.state / name
+        path.write_text(json.dumps({'notified': [row['ts'] + '|' + row['rule'][:40]], 'checked': []}), encoding='utf-8')
+        when = time.time() - days_ago * 86400
+        os.utime(path, (when, when))
+        return path
+
+    def opened_notes(self) -> list:
+        """correction_lines 를 부르는 동안 연 알림 기록 파일 이름."""
+        import builtins
+        (sc, _), names, real = self.inproc(), [], builtins.open
+
+        def spy(file, *args, **kwargs):
+            if str(file).endswith('.corr.json'):
+                names.append(os.path.basename(str(file)))
+            return real(file, *args, **kwargs)
+        with mock.patch.object(builtins, 'open', side_effect=spy):
+            self.lines = sc.correction_lines(str(self.here))
+        return names
+
+    def test_notification_files_are_read_only_when_they_can_matter(self) -> None:
+        old, fresh = self.row('어제 알린 교정', days_ago=1), self.row('새 교정')
+        self.notified_file('stale.corr.json', fresh, days_ago=9)       # 후보보다 오래됐으니 이 후보를 알렸을 수 없다
+        self.notified_file('recent.corr.json', old, days_ago=0.9)
+        self.assertEqual(self.opened_notes(), [])                      # 대기열이 비면 하나도 열지 않는다
+        self.queue_rows([self.row('다른 폴더 교정', cwd=str(self.root / 'elsewhere'))])
+        self.assertEqual(self.opened_notes(), [])                      # 이 폴더의 후보가 없어도 같다
+        self.queue_rows([old, fresh])
+        self.assertEqual(self.opened_notes(), ['recent.corr.json'])
+        self.assertIn('  · 새 교정', self.lines)
+        self.assertNotIn('  · 어제 알린 교정', self.lines)
 
     def test_at_most_three_latest_and_rest_next_time(self) -> None:
         self.queue_rows([self.row('규칙 %d' % i, days_ago=0.01 * (5 - i)) for i in range(5)])
