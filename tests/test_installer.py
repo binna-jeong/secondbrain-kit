@@ -636,6 +636,28 @@ class SafetyTest(unittest.TestCase):
             self.assertEqual(f.read_text(encoding='utf-8'), '{"hooks": {')
             self.assertEqual(inst.read_json(Path(d) / 'missing.json'), {})
 
+    @unittest.skipUnless(os.name == 'nt', '윈도우만 열린 파일을 못 바꾼다')
+    def test_write_json_survives_a_file_held_for_a_moment(self):
+        """2026-12-27: 다른 프로그램이 새 settings.json 을 0.1~0.2초 쥐고 있어 설치기가 훅 단계에서 두 번 멈췄다"""
+        inst, real, tries = load('sbkit_install_held', 'installer/install.py'), os.replace, []
+
+        def held(source, target):
+            tries.append(1)
+            if len(tries) <= self.held_for:
+                raise PermissionError(13, 'in use')
+            real(source, target)
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(os, 'replace', held), mock.patch('time.sleep'):
+            f = Path(t) / 'settings.json'
+            f.write_text('{"old": 1}', encoding='utf-8')
+            self.held_for = 4
+            inst.write_json(f, {'a': 1})
+            self.assertEqual(json.loads(f.read_text(encoding='utf-8')), {'a': 1})
+            self.held_for = 10 ** 6   # 끝까지 못 바꾸면 원래 설정이 남고, 임시 파일은 남지 않는다
+            with self.assertRaises(PermissionError):
+                inst.write_json(f, {'a': 2})
+            self.assertEqual(json.loads(f.read_text(encoding='utf-8')), {'a': 1})
+            self.assertEqual(list(Path(t).glob('.*.sbkit-tmp')), [])
+
     def test_write_json_leaves_no_temp(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(inst, 'DRY', False):
             f = Path(d) / 'settings.json'

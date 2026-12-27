@@ -130,7 +130,15 @@ def write_json(path: Path, data: dict) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.chmod(tmp, mode)
-    os.replace(tmp, path)  # 원자적 교체 — 중간에 끊겨도 반쪽 JSON 이 남지 않는다
+    import sb_store
+    try:
+        sb_store._replace(tmp, str(path))  # 원자적 교체 — 중간에 끊겨도 반쪽 JSON 이 남지 않는다. 윈도우에서 다른 프로그램이 방금 만든 파일을 잠깐 쥐고 있으면 다시 해 본다
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def base_python() -> str:
@@ -985,7 +993,14 @@ def win_launchers(direct: bool) -> dict:
         sh = WIN_SB_SH
         for k, v in (('venv', VPY.parents[1].as_posix()), ('shim', VPY), ('script', script.as_posix())):   # 경로에 든 $ ` " 가 셸에서 풀리지 않게 한다
             sh = sh.replace('{%s}' % k, re.sub(r'([\\$`"])', r'\\\1', str(v)))
-    return {'sb.cmd': '@echo off\r\n"%s" "%s" %%*\r\n' % (VPY, script), 'sb': sh}
+    out = {'sb.cmd': '@echo off\r\n"%s" "%s" %%*\r\n' % (VPY, script), 'sb': sh}
+    if not out['sb.cmd'].isascii():
+        # cmd.exe 는 .cmd 를 콘솔 코드페이지(한국어 윈도우는 949)로 읽어, UTF-8 로 적은 한글 경로를 못 찾는다. 코드페이지는 창마다 달라 맞춰 적을 수도 없다.
+        # 그래서 글에는 자기 폴더(%~dp0)에서 가는 길만 두고, 키트 경로는 파이썬이 읽는 sb_run.py 에 아스키로 적는다.
+        out['sb.cmd'] = '@echo off\r\n"%%~dp0%s" "%%~dp0sb_run.py" %%*\r\n' % os.path.relpath(VPY, SB_HOME / 'bin')
+        out['sb_run.py'] = ('import os, runpy, sys\nscript = %s\nsys.argv[0], sys.path[0] = script, os.path.dirname(script)\n'
+                            "runpy.run_path(script, run_name='__main__')\n" % ascii(str(script)))
+    return out
 
 
 def sb_launcher() -> None:
