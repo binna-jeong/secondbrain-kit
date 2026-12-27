@@ -839,5 +839,101 @@ class StopGateCommandTest(unittest.TestCase):
         self.assertEqual(self.run_cmd(SB_RECALL_GATE_DIR='/elsewhere'), 'RAN')   # 폴더를 바꿨으면 판정을 파이썬에 맡긴다
 
 
+class SetupRerankTest(unittest.TestCase):
+    """2b단계: 패키지·모델·(윈도우 인텔 그래픽) openvino 준비 → 측정 → 떠 있는 회수 서버 내리기. 실패는 경고만."""
+
+    BENCH = {'ok': True, 'backend': 'openvino-GPU', 'error': None, 'budget_s': None, 'deadline_s': 4.0,
+             'pair_ms': 45, 'candidates': 30, 'all_s': 1.35}
+
+    def go(self, results, *, win=False, gpu_names='', no_rerank=False, env=None):
+        calls = []
+
+        def fake_run(cmd, check=True, capture=False, env=None, cwd=None):
+            cmd = [str(c) for c in cmd]
+            calls.append(cmd)
+            if cmd[0] == 'powershell':
+                return subprocess.CompletedProcess(cmd, 0, gpu_names, '')
+            for key, res in results.items():
+                if key in ' '.join(cmd):
+                    return res
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+        args = mock.Mock(no_rerank=no_rerank)
+        with mock.patch.object(inst, 'run', side_effect=fake_run), mock.patch.object(inst, 'IS_WIN', win), \
+                mock.patch.object(inst, 'which', return_value='powershell' if win else None), \
+                mock.patch.object(inst, 'WARNINGS', []) as warnings, mock.patch.object(inst, 'DRY', False), \
+                mock.patch.dict(os.environ, env or {}), mock.patch.object(inst, 'say') as said:
+            inst.setup_rerank(args, {'uv': 'uv'})
+        return calls, warnings, ' '.join(str(c.args[0]) for c in said.call_args_list)
+
+    def bench(self, out):
+        return {'rerank-bench': subprocess.CompletedProcess([], 0, 'noise\n' + json.dumps(out) + '\n', '')}
+
+    def test_mac_installs_package_downloads_model_measures_and_restarts_server(self):
+        calls, warnings, said = self.go(self.bench(self.BENCH))
+        pip = next(c for c in calls if 'pip' in c)
+        self.assertIn('sentence-transformers', pip)
+        self.assertNotIn('openvino', pip)
+        self.assertTrue(any('snapshot_download' in ' '.join(c) and inst.RERANK_MODEL in c for c in calls))
+        self.assertTrue(any('rerank-bench' in c for c in calls))
+        self.assertEqual(calls[-1][-1], 'stop')
+        self.assertIn('openvino-GPU', said)
+        self.assertIn('상위 30개', said)
+        self.assertEqual(warnings, [])
+
+    def test_windows_intel_graphics_adds_openvino(self):
+        calls, _w, _s = self.go(self.bench(self.BENCH), win=True, gpu_names='Intel(R) Graphics|Microsoft Basic Display')
+        self.assertIn('openvino', next(c for c in calls if 'pip' in c))
+        calls, _w, _s = self.go(self.bench(self.BENCH), win=True, gpu_names='NVIDIA GeForce')
+        self.assertNotIn('openvino', next(c for c in calls if 'pip' in c))
+
+    def test_skip_flag_and_setting(self):
+        for kw in ({'no_rerank': True}, {'env': {'SB_RECALLD_RERANK': '0'}}):
+            calls, warnings, _s = self.go({}, **kw)
+            self.assertEqual((calls, warnings), ([], []))
+
+    def test_failures_warn_and_stop_without_raising(self):
+        fail = subprocess.CompletedProcess([], 1, '', 'network down')
+        calls, warnings, _s = self.go({'pip': fail})
+        self.assertFalse(any('snapshot_download' in ' '.join(c) for c in calls))
+        self.assertIn('설치 실패', warnings[0])
+        calls, warnings, _s = self.go({'snapshot_download': fail})
+        self.assertFalse(any('rerank-bench' in c for c in calls))
+        self.assertIn('network down', warnings[0])
+        _c, warnings, _s = self.go(self.bench(dict(self.BENCH, ok=False, error='No module named torch')))
+        self.assertIn('No module named torch', warnings[0])
+        _c, warnings, _s = self.go(self.bench(dict(self.BENCH, pair_ms=2500, candidates=1)))
+        self.assertIn('너무 느려', warnings[0])
+
+    def test_slow_but_usable_pc_gets_latency_warning_only_on_auto_budget(self):
+        slow = dict(self.BENCH, pair_ms=150, candidates=11, all_s=4.5)
+        _c, warnings, _s = self.go(self.bench(slow))
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('SB_RECALLD_RERANK_BUDGET=1.5', warnings[0])
+        _c, warnings, _s = self.go(self.bench(dict(slow, budget_s=1.5)))
+        self.assertEqual(warnings, [])                     # 사용자가 상한을 정했으면 경고하지 않는다
+
+    def test_windows_without_powershell_skips_openvino(self):
+        calls = []
+        with mock.patch.object(inst, 'IS_WIN', True), mock.patch.object(inst, 'which', return_value=None), \
+                mock.patch.object(inst, 'run', side_effect=lambda *a, **k: calls.append(a)):
+            self.assertFalse(inst.intel_gpu())
+        self.assertEqual(calls, [])
+
+    def test_doctor_rerank_row(self):
+        level, _name, detail = doctor.rerank_row({'reranker': True, 'reranker_backend': 'torch-mps', 'reranker_pair_ms': 13,
+                                                  'reranker_budget_s': None})
+        self.assertEqual(level, '✅')
+        self.assertIn('torch-mps', detail)
+        self.assertIn('자동', detail)
+        self.assertIn('0.4초', detail)
+        self.assertIn('1.5초', doctor.rerank_row({'reranker': True, 'reranker_pair_ms': 40, 'reranker_budget_s': 1.5})[2])
+        self.assertEqual(doctor.rerank_row({'reranker': False, 'reranker_error': 'No module'})[0], '⚠')
+        self.assertEqual(doctor.rerank_row({'reranker': False, 'reranker_error': None})[0], '⚠')
+        with mock.patch.dict(os.environ, {'SB_RECALLD_RERANK': '0'}):
+            level, _n, detail = doctor.rerank_row({'reranker': False, 'reranker_error': None})
+        self.assertEqual(level, '✅')
+        self.assertIn('SB_RECALLD_RERANK=0', detail)
+
+
 if __name__ == '__main__':
     unittest.main()

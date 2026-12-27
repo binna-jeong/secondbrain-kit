@@ -217,7 +217,11 @@ class KeywordSearchTest(unittest.TestCase):
                     want = c.execute(self.OLD.format(' AND project IN (?,?)'), (match, *tags, 30)).fetchall() if tags else []
                     seen = {r[0] for r in want}
                     want += [r for r in c.execute(self.OLD.format(''), (match, 30)) if r[0] not in seen]
-                    self.assertEqual(sb_recalld.Engine._search(c, match, tags, 30), want)
+                    search = sb_recalld.Engine.__new__(sb_recalld.Engine)._search
+                    got = search(c, match, tags, 30) if tags else []
+                    first = {r[0] for r in got}
+                    got += [r for r in search(c, match, None, 30) if r[0] not in first]
+                    self.assertEqual(got, want)
 
 
 class StagingDirTest(unittest.TestCase):

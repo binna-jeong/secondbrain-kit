@@ -127,7 +127,7 @@ class OtherKitLocationTests(unittest.TestCase):
             spec = importlib.util.spec_from_file_location('sbkit_install_loc', str(kit / 'installer' / 'install.py'))
             m = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(m)
-            for name in ('check_prereqs', 'setup_venv', 'install_claude_mem', 'pin_chroma_mcp', 'setup_embedding',
+            for name in ('check_prereqs', 'setup_venv', 'setup_rerank', 'install_claude_mem', 'pin_chroma_mcp', 'setup_embedding',
                          'merge_claude_mem_settings', 'claude_hooks', 'codex_setup', 'rules', 'sb_launcher',
                          'schedule', 'vault_onboarding', 'setup_stage'):
                 setattr(m, name, lambda *a, **k: {})

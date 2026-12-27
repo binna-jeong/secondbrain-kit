@@ -646,6 +646,23 @@ def check_disk_usage():
     rec('✅', '디스크 사용', detail)
 
 
+def rerank_row(h):
+    """회수 서버 /health → 재순위기 한 줄(장치·한 쌍 시간·후보 30개에 드는 시간·예산)."""
+    name = '회수 재순위기'
+    n = 30   # sb_recalld.CANDIDATES 와 같은 값(doctor 는 회수 서버 모듈을 읽지 않고 /health 만 본다)
+    if h.get('reranker'):
+        budget = h.get('reranker_budget_s')
+        budget = '자동(응답 마감까지 남은 시간의 절반)' if budget is None else '%s초' % budget
+        ms = h.get('reranker_pair_ms')
+        full = ' — 후보 %d개 약 %.1f초' % (n, ms * n / 1000) if ms else ''
+        return '✅', name, '%s, 한 쌍 %sms%s, 예산 %s' % (h.get('reranker_backend'), ms, full, budget)
+    if h.get('reranker_error'):
+        return '⚠', name, '꺼짐(%s) — 설치기를 다시 실행하면 패키지·모델을 준비한다' % str(h['reranker_error'])[:60]
+    if os.environ.get('SB_RECALLD_RERANK', '1') == '0':
+        return '✅', name, '설정으로 꺼짐(SB_RECALLD_RERANK=0)'
+    return '⚠', name, '적재 중이거나 패키지·모델이 없음 — 잠시 뒤 다시 확인, 계속되면 설치기 다시 실행'
+
+
 def check_sb():
     found = shutil.which('sb')
     rec('✅' if found else '⚠', 'sb 명령', found or 'PATH 에 없음(새 터미널에서 다시 확인)')
@@ -653,6 +670,11 @@ def check_sb():
         import sb_recalld
         up = sb_recalld.is_up()
         rec('✅' if up else '⚠', '회수 상주 서버(sb_recalld)', sb_recalld.base_url() if up else '꺼짐 — 새 세션을 열거나 `sb recall` 한 번이면 뜸')
+        if up:
+            try:
+                rec(*rerank_row(json.loads(_get(sb_recalld.base_url() + '/health'))))
+            except Exception as exc:  # noqa: BLE001 — /health 조회 실패는 재순위기 줄만 ⚠
+                rec('⚠', '회수 재순위기', '/health 조회 실패: %s' % str(exc)[:60])
     except Exception as exc:  # noqa: BLE001
         rec('⚠', '회수 상주 서버(sb_recalld)', str(exc)[:80])
     if IS_WIN:   # Claude Code 의 Bash 도구(Git Bash)는 sb.cmd 를 `sb` 로 못 부른다

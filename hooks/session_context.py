@@ -113,13 +113,6 @@ def correction_lines(cwd: str) -> list:
         return []
     state_dir = os.environ.get('SB_RECALL_STATE_DIR') or sb_config.sb_path('index', 'sb-recall-state')
     briefed_path = os.path.join(state_dir, 'corrections.briefed.json')
-    seen = set()
-    for fp in glob.glob(os.path.join(state_dir, '*.corr.json')):
-        try:
-            with open(fp, encoding='utf-8') as fh:
-                seen |= set(json.load(fh).get('notified', []))
-        except Exception:
-            pass
     try:
         with open(briefed_path, encoding='utf-8') as fh:
             briefed = set(json.load(fh))
@@ -137,8 +130,21 @@ def correction_lines(cwd: str) -> list:
         if not isinstance(r, dict) or not r.get('cwd') or not r.get('rule'):   # 빈 cwd 는 realpath('')=현재 폴더라 오매칭된다
             continue
         key = r.get('ts', '') + '|' + r['rule'][:40]   # sb_recall.pending_corrections 와 같은 키
-        if r.get('ts', '') >= cut and key not in seen and key not in briefed and _same_dir(r['cwd'], cwd):
+        if r.get('ts', '') >= cut and key not in briefed and _same_dir(r['cwd'], cwd):
             cands.append((key, r['rule']))
+    if not cands:
+        return []
+    # 세션마다 하나씩 쌓이는 알림 기록은 보여 줄 후보가 있을 때만, 그 후보를 담을 수 있는 것만 읽는다.
+    # 후보는 최근 CORRECTION_DAYS 일 것이고 알림은 후보보다 뒤에 적히므로, 더 오래된 파일은 결과를 바꾸지 않는다(여유 하루).
+    oldest, seen = time.time() - (CORRECTION_DAYS + 1) * 86400, set()
+    for fp in glob.glob(os.path.join(state_dir, '*.corr.json')):
+        try:
+            if os.stat(fp).st_mtime >= oldest:
+                with open(fp, encoding='utf-8') as fh:
+                    seen |= set(json.load(fh).get('notified', []))
+        except Exception:
+            pass
+    cands = [c for c in cands if c[0] not in seen]
     if not cands:
         return []
     shown = cands[-CORRECTION_MAX:]

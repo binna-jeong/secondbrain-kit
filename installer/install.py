@@ -9,6 +9,7 @@
 하는 일 (각 단계는 멱등 — 여러 번 돌려도 같은 결과):
   1  사전 요구사항 확인 (node, git, uv, claude, codex, ollama)
   2  venv (~/.secondbrain/.venv) + requirements
+  2b 재순위: sentence-transformers·재순위 모델 내려받기, 윈도우 인텔 그래픽이면 openvino, 측정(장치·한 쌍 시간) — --no-rerank 로 생략
   3  claude-mem 설치 (npx claude-mem install — bun/uv 자동 설치, 플러그인 등록까지) + chroma-mcp 고정 도구
      (권장판·워커 인자는 bin/sb_claude_mem.py 가 기준)
   4  한국어 임베딩: Ollama bge-m3-ko(BGE-m3-ko GGUF, 실패 시 bge-m3) + Chroma 컬렉션 선생성(OpenAI 호환 EF → Ollama /v1)
@@ -267,6 +268,59 @@ def setup_venv(tools) -> None:
     env = dict(os.environ, SB_HOME=str(SB_HOME), SB_STATE_ALLOW_OPERATIONAL_MIGRATION='1')
     run([str(VPY), str(KIT / 'bin' / 'sb_state.py'), 'migrate', '--db', str(SB_HOME / 'state.db'),
          '--allow-operational'], env=env)
+
+
+# ── 2b 재순위 ──
+RERANK_MODEL = os.environ.get('SB_RERANK_MODEL', 'nlpai-lab/KURE-Reranker-nano')   # sb_recalld.RERANK_MODEL 과 같은 기본값
+
+
+def intel_gpu() -> bool:
+    """윈도우에서 인텔 그래픽 장치가 보이는가 — openvino(내장 그래픽 가속)를 깔지 정한다. 맥은 mps 를 쓴다."""
+    if not IS_WIN:
+        return False
+    r = run(['powershell', '-NoProfile', '-Command', '(Get-CimInstance Win32_VideoController).Name -join "|"'],
+            check=False, capture=True) if which('powershell') else None
+    return 'intel' in ((r and r.stdout) or '').lower()
+
+
+def setup_rerank(args, tools) -> None:
+    """재순위기 준비(2026-12-06): 예전엔 사람이 패키지·모델을 따로 넣어야 켜졌고, 그래픽 가속 없는 윈도우 노트북은
+    CPU 재순위가 수십 초였다. 실패해도 설치는 계속한다(재순위 없이도 회수는 돈다)."""
+    say('\n[2b] 재순위 준비·측정')
+    if args.no_rerank or os.environ.get('SB_RECALLD_RERANK', '1') == '0':
+        say('  건너뜀(--no-rerank 또는 SB_RECALLD_RERANK=0)')
+        return
+    uv = tools['uv'] or 'uv'
+    pkgs = ['sentence-transformers'] + (['openvino'] if intel_gpu() else [])
+    if run([uv, 'pip', 'install', '--python', str(VPY), *pkgs], check=False).returncode != 0:
+        WARNINGS.append('재순위 패키지(%s) 설치 실패 — 회수는 재순위 없이 돈다. 네트워크를 확인하고 설치기를 다시 실행' % ', '.join(pkgs))
+        return
+    dl = run([str(VPY), '-c', 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1])',
+              RERANK_MODEL], check=False, capture=True)
+    if dl.returncode != 0:
+        WARNINGS.append('재순위 모델 %s 내려받기 실패: %s' % (RERANK_MODEL, (dl.stderr or '').strip()[-160:]))
+        return
+    env = dict(os.environ, SB_HOME=str(SB_HOME), PYTHONIOENCODING='utf-8')
+    b = run([str(VPY), str(KIT / 'bin' / 'sb_recalld.py'), 'rerank-bench', '--json'], check=False, capture=True, env=env)
+    if DRY:
+        return
+    try:
+        out = json.loads((b.stdout or '').strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        out = {'ok': False, 'error': (b.stderr or b.stdout or '').strip()[-160:]}
+    import sb_recalld
+    say('  ' + sb_recalld.bench_line(out))
+    if not out.get('ok'):
+        WARNINGS.append('재순위기 측정 실패 — %s' % (out.get('error') or '?'))
+    elif out.get('candidates', 0) < 2:
+        WARNINGS.append('재순위가 너무 느려(한 쌍 %sms) 회수 대부분에서 건너뛴다 — 그래픽 가속이 없는 PC. '
+                        '끌려면 SB_RECALLD_RERANK=0' % out.get('pair_ms'))
+    elif out.get('candidates', 0) < sb_recalld.CANDIDATES and out.get('budget_s') is None:
+        WARNINGS.append('재순위가 느린 PC(한 쌍 %sms, 후보 30개 모두 %s초)라 매 프롬프트 회수가 보통 약 %.0f초(최대 응답 마감까지) 걸린다. '
+                        '줄이려면 SB_RECALLD_RERANK_BUDGET=1.5(후보를 덜 재순위)' % (
+                            out.get('pair_ms'), out.get('all_s'), out.get('deadline_s', 4.0) / 2 + sb_recalld.STAGE_MARGIN))
+    # 떠 있는 회수 서버는 재순위기 없이 떴을 수 있어 내린다(다음 세션·sb recall 때 다시 뜬다)
+    run([str(VPY), str(KIT / 'bin' / 'sb_recalld.py'), 'stop'], check=False, capture=True, env=env)
 
 
 # ── 3 claude-mem ────────────────────────────────────────────────────
@@ -1281,6 +1335,7 @@ def main() -> None:
     ap.add_argument('--uninstall', action='store_true')
     ap.add_argument('--doctor', action='store_true')
     ap.add_argument('--no-embed', action='store_true', help='Ollama 한국어 임베딩 생략')
+    ap.add_argument('--no-rerank', action='store_true', help='재순위 패키지·모델 준비·측정(2b단계) 생략')
     ap.add_argument('--no-codex', action='store_true')
     ap.add_argument('--no-schedule', action='store_true')
     ap.add_argument('--with-consolidate', action='store_true', help='주간 LLM 통합 요약 스케줄 추가')
@@ -1303,6 +1358,7 @@ def main() -> None:
     say('secondbrain-kit 설치 — %s %s, SB_HOME=%s' % (platform.system(), platform.machine(), SB_HOME))
     tools = check_prereqs(args)
     setup_venv(tools)
+    setup_rerank(args, tools)
     install_claude_mem(args, tools)
     pin_chroma_mcp(tools)
     setup_embedding(args, tools)

@@ -35,6 +35,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from collections import Counter
 from contextlib import closing
 from http.client import HTTPException
@@ -250,7 +251,18 @@ TEXT_MAX_CHARS = 4000
 # 매번 빈손이었다. 후보 한 쌍당 시간을 재어 예산 안에 드는 상위 몇 개만 재순위하고, 2개도 못 들면 결합 순서를 그대로 쓴다.
 # 그 PC의 인텔 내장 그래픽(OpenVINO GPU)에서는 같은 모델이 CPU보다 17배 빨랐다(후보 30·입력 512: 51초→3.0초).
 # 입력 길이는 mps 가 아니면 256: 재생 80문항에서 관련 비율 30·512 .455, 30·256 .441, 20·512 .420, 15·512 .392(재순위 끔 .333).
-RERANK_BUDGET = float(os.environ.get('SB_RECALLD_RERANK_BUDGET', '1.5'))
+# 예산 기본값은 자동(2026-12-06): 응답 마감까지 남은 시간을 다 쓴다. 같은 PC 같은 그래픽에서도 한 쌍이 40~249ms로 흔들려 고정 숫자는 금방
+# 낡았다(1.5초로는 느릴 때 후보 6개만 재순위). 숫자를 주면 그 초를 상한으로 쓴다(예전 동작).
+def _rerank_budget():
+    raw = (os.environ.get('SB_RECALLD_RERANK_BUDGET') or 'auto').strip()
+    try:
+        v = float(raw)
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+RERANK_BUDGET = _rerank_budget()   # None = 자동(응답 마감까지)
 RERANK_MAXLEN = int(os.environ.get('SB_RECALLD_RERANK_MAXLEN', '0') or 0)   # 0 = mps 512, 그 밖 256
 RERANK_THREADS = int(os.environ.get('SB_RECALLD_RERANK_THREADS', '0') or 0)   # 0 = torch 기본(CPU에서만 적용)
 RERANK_DEVICE = os.environ.get('SB_RECALLD_RERANK_DEVICE', 'auto')   # auto | torch | openvino
@@ -669,8 +681,10 @@ class Reranker:
         worker = getattr(self, 'worker', None)
         if worker is None:   # 시험용 가짜 모델(예산·전용 스레드 없이 바로 예측)
             return self._blend(ids, self.model.predict([(query, t) for t in texts], batch_size=16))
-        left = RERANK_BUDGET * 2 if deadline is None else deadline - time.perf_counter()
-        budget = max(0.0, min(RERANK_BUDGET, left))
+        left = RESPONSE_DEADLINE if deadline is None else deadline - time.perf_counter()
+        # 자동 예산은 남은 시간의 절반 — 고정 예산처럼 대기 여유를 2배 둔다. 남은 시간을 다 채우면 한 쌍이 측정보다
+        # 조금만 느려도 대기를 넘겨 재순위를 통째로 버린다(같은 PC에서 한 쌍이 40~249ms로 흔들렸다).
+        budget = max(0.0, left / 2 if RERANK_BUDGET is None else min(RERANK_BUDGET, left))
         k = min(len(ids), int(budget / max(self.pair_s or 0.0, 1e-6)))
         pairs = [(query, t) for t in texts]
         if k < 2:
@@ -682,7 +696,7 @@ class Reranker:
         future = worker.submit(self._predict, pairs[:k])
         future.add_done_callback(lambda _f: self.busy.release())
         try:
-            scores = future.result(timeout=max(0.0, min(RERANK_BUDGET * 2, left)))
+            scores = future.result(timeout=max(0.0, left if RERANK_BUDGET is None else min(RERANK_BUDGET * 2, left)))
         except concurrent.futures.TimeoutError:
             return None
         return self._blend(ids[:k], scores) + ids[k:]
@@ -851,26 +865,24 @@ class Engine:
                         if (t.tag.startswith('NN') and t.tag != 'NNB') or t.tag in {'SL', 'SN', 'SH'}]   # NNB: 의존명사(거·것·수)
         return list(dict.fromkeys(toks))
 
-    @staticmethod
-    def _search(conn, match, project, limit):
-        """키워드 후보: (같은 프로젝트 상위 limit 건) + (전체 상위 limit 건, 겹침 제외). 행은 (obs_id, bm25, project, body).
-        점수만 먼저 매겨 줄을 세우고 본문은 고른 후보만 읽는다. 예전 질의는 맞은 기록(1.9만 건에서 평균 7,500건)의 본문을
-        모두 읽어 정렬하는 일을 두 번 해서, 동시 요청이 겹치면 이 단계만 4초까지 늘어 훅이 시간 초과로 끝났다(2026-12-25)."""
-        hits = conn.execute('SELECT rowid, bm25(ko_fts) FROM ko_fts WHERE ko_fts MATCH ?', (match,)).fetchall()
-        hits.sort(key=lambda r: (r[1], r[0]))   # rowid = obs_id(sb_fts_ko 가 그렇게 넣는다)
-        picked = []
+    def _search(self, conn, match, project, limit):
+        """bm25 상위 limit 건. MATCH·bm25 는 기록 대부분(운영 중앙 13만 건)을 훑어 비싸므로 같은 연결·같은 match 에서는
+        한 번만 하고(임시 표), 프로젝트용·전체용 두 번째 호출이 그 번호·점수를 다시 쓴다. 본문은 뽑힌 행만 읽는다."""
+        if not conn.in_transaction:
+            conn.execute('BEGIN')   # 훑기와 본문 읽기가 같은 시점을 보게 한다(ro 연결 — 닫힐 때 끝난다)
+        hits = 'hits_%08x' % zlib.crc32(match.encode('utf-8'))
+        conn.execute('CREATE TEMP TABLE IF NOT EXISTS %s AS SELECT rowid AS r, bm25(ko_fts) AS s FROM ko_fts WHERE ko_fts MATCH ?' % hits,
+                     (match,))
+        sql, params = 'SELECT h.r, h.s FROM temp.%s h' % hits, []
         if project:
             tags = [project] if isinstance(project, str) else list(project)
-            own = {r[0] for r in conn.execute('SELECT obs_id FROM ko_docs WHERE project IN (%s)' % ','.join('?' * len(tags)), tags)}
-            picked = [r for r in hits if r[0] in own][:limit]
-        seen = {r[0] for r in picked}
-        picked += [r for r in hits[:limit] if r[0] not in seen]
-        rows = {}
-        for i in range(0, len(picked), 500):
-            part = [r[0] for r in picked[i:i + 500]]
-            rows.update((r[0], r[1:]) for r in conn.execute(
-                'SELECT rowid, project, body FROM ko_fts WHERE rowid IN (%s)' % ','.join('?' * len(part)), part))
-        return [(oid, score, *rows[oid]) for oid, score in picked if oid in rows]
+            sql += ' JOIN ko_docs d ON d.obs_id = h.r WHERE d.project IN (%s)' % ','.join('?' * len(tags))
+            params += tags
+        top = conn.execute(sql + ' ORDER BY h.s, h.r LIMIT ?', [*params, limit]).fetchall()
+        ids = [r for r, _s in top]
+        full = {row[0]: row[1:] for row in conn.execute(
+            'SELECT rowid, obs_id, project, body FROM ko_fts WHERE rowid IN (%s)' % ','.join('?' * len(ids)), ids)} if ids else {}
+        return [(full[r][0], s, full[r][1], full[r][2]) for r, s in top if r in full]
 
     def recall(self, query, project, limit):
         began, laps = time.time(), [time.perf_counter()]
@@ -895,7 +907,9 @@ class Engine:
                                           'vectors': 'busy', 'rerank': False, 'busy': True}, 'tokens': toks}
         try:
             with closing(self.ko.open_index(create=False)) as conn:
-                rows = self._search(conn, match, self.project_tags(project) if project else None, width)
+                rows = self._search(conn, match, self.project_tags(project), width) if project else []
+                seen = {r[0] for r in rows}
+                rows += [r for r in self._search(conn, match, None, width) if r[0] not in seen]
         finally:
             FTS_SLOTS.release()
         spent['fts'] = lap()
@@ -1203,7 +1217,8 @@ def serve(port, idle_hours):
                                              'gate_hook': gate is not None, 'home': str(sb_config.home())}, **vec,
                                             reranker=bool(rr and rr.model is not None), reranker_error=rr and rr.error,
                                             reranker_backend=rr and rr.backend,
-                                            reranker_pair_ms=rr and rr.pair_s and round(rr.pair_s * 1000)))
+                                            reranker_pair_ms=rr and rr.pair_s and round(rr.pair_s * 1000),
+                                            reranker_budget_s=RERANK_BUDGET, response_deadline_s=RESPONSE_DEADLINE))
             if url.path == '/recall':
                 try:
                     q = (qs.get('q') or [''])[0][:500]
@@ -1309,9 +1324,40 @@ def query(text, project, limit, as_json, port=None):
     return 0
 
 
+STAGE_MARGIN = 0.5   # 키워드·벡터 단계가 응답 마감에서 먼저 쓰는 시간(그 PC 평소 0.3~0.5초)
+
+
+def rerank_bench(timeout=900):
+    """설치기·점검용: 재순위기를 이 프로세스에서 적재해 장치·한 쌍 시간·회수 한 번에 재순위할 후보 수를 돌려준다.
+    OpenVINO 장치면 이때 모델 변환·컴파일 캐시가 만들어져 회수 서버의 첫 기동이 빨라진다."""
+    r = Reranker()
+    end = time.time() + timeout
+    while r.model is None and r.error is None and time.time() < end:
+        time.sleep(0.5)
+    r.worker.shutdown(wait=False)
+    out = {'ok': r.model is not None, 'backend': r.backend, 'error': r.error, 'budget_s': RERANK_BUDGET,
+           'deadline_s': RESPONSE_DEADLINE, 'pair_ms': None, 'candidates': 0, 'all_s': None}
+    if r.model is not None and r.pair_s:
+        avail = (RESPONSE_DEADLINE - STAGE_MARGIN) / 2   # Reranker.order 의 자동 예산과 같은 식(남은 시간의 절반)
+        avail = avail if RERANK_BUDGET is None else min(RERANK_BUDGET, avail)
+        out.update(pair_ms=round(r.pair_s * 1000), candidates=max(0, min(CANDIDATES, int(avail / r.pair_s))),
+                   all_s=round(CANDIDATES * r.pair_s, 2))
+    elif r.model is None and not r.error:
+        out['error'] = 'timeout loading reranker'
+    return out
+
+
+def bench_line(out):
+    if not out['ok']:
+        return '재순위기 적재 실패: %s' % (out.get('error') or '?')
+    budget = '자동(응답 마감 %.0f초까지 남은 시간의 절반)' % out['deadline_s'] if out['budget_s'] is None else '%.1f초' % out['budget_s']
+    return '%s, 한 쌍 %sms, 후보 %d개 모두 %s초 → 회수 한 번에 상위 %d개 재순위(예산 %s)' % (
+        out['backend'], out['pair_ms'], CANDIDATES, out['all_s'], out['candidates'], budget)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('cmd', choices=('serve', 'ensure', 'status', 'query', 'stop'))
+    ap.add_argument('cmd', choices=('serve', 'ensure', 'status', 'query', 'stop', 'rerank-bench'))
     ap.add_argument('text', nargs='?', default='')
     ap.add_argument('--project', help='기본: 현재 폴더 이름(claude-mem project). SB_RECALL_ROOT_PROJECT=1 이면 워크스페이스 루트 폴더 이름')
     ap.add_argument('--global', dest='glob', action='store_true')
@@ -1338,6 +1384,13 @@ def main():
         except Exception:  # noqa: BLE001
             print('not running')
         return 0
+    if a.cmd == 'rerank-bench':
+        out = rerank_bench()
+        if a.json:
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            print(bench_line(out))
+        return 0 if out['ok'] else 1
     if a.cmd == 'serve':
         return serve(a.port, a.idle_hours)
     if a.cmd == 'ensure':

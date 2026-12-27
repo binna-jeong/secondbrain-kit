@@ -41,8 +41,12 @@ class GateAnyTests(unittest.TestCase):
         self.addCleanup(hyb.stop)
 
     def recall(self, project, limit=5, **env):
+        # 시험마다 엔진 하나만 만든다 — 두 번째 Engine() 은 색인이 있어 전체 검사를 뒤 스레드로 돌리고(기동 비차단),
+        # 그 스레드가 임시 폴더 정리와 겹치면 폴더가 비지 않아 간헐적으로 실패했다. GATE_ANY 는 요청 때 읽는다.
         with patch.dict(os.environ, env):
-            return sb_recalld.Engine().recall(Q, project, limit)
+            if not hasattr(self, 'engine'):
+                self.engine = sb_recalld.Engine()
+            return self.engine.recall(Q, project, limit)
 
     def test_switch_on_lets_passing_other_project_row_open_gate(self):
         out = self.recall('work', SB_RECALLD_GATE_ANY='1')
