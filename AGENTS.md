@@ -17,7 +17,7 @@ Claude Code 훅 ─┐   Codex 훅(hooks/codex_hook.py: exec 자동화 제외) �
        hooks/sb_error_recall.py (Claude 도구 실패 시 같은 오류 기록), hooks/sb_correction.py (교정 판정, LLM 설정 없으면 꺼짐),
        hooks/recall_gate.py (Claude 질문 전·종료 전 회상 강제, 서브에이전트 안내)
 규칙   ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md 의 <!-- secondbrain-kit:begin/end --> 블록 (원문: templates/memory-rules.md)
-배치   bin/nightly.py (매일 05:07: [pii] → preflight → ko-index → automemory → rules → snapshot → health), bin/sb_fts_ko.py build (매시간)
+배치   bin/nightly.py (매일 05:07: [pii] → preflight → ko-index → automemory → rules → snapshot → health), bin/sb_fts_ko.py build (매시간, 원장 지문이 같으면 대조 생략 — 야간 ko-index 는 --verify 로 전수 대조)
 ```
 
 키트가 거는 Claude Code 훅은 6종이다: SessionStart · UserPromptSubmit · PreToolUse(AskUserQuestion) · Stop · SubagentStart · PostToolUseFailure. PostToolUseFailure는 Claude Code 2.1.119 이상에서만 등록하므로 그보다 낮으면 5종이다(2.1.101 이전은 모르는 이벤트가 있으면 settings.json 전체를 무시한다). 키트는 도구 호출마다 뜨는 PostToolUse 훅을 두지 않는다(claude-mem 플러그인의 캡처 훅은 별개). Codex 쪽 키트 훅은 캡처(hooks/codex_hook.py)와 SessionStart·UserPromptSubmit이다.
