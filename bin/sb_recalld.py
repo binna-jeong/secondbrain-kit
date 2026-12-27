@@ -373,6 +373,7 @@ class Vectors:
             raise
 
     def _load(self, stack, path, slot, created):
+        sb_config.local_env()
         import chromadb
         from chromadb.config import Settings
         client = chromadb.PersistentClient(path=path, settings=Settings(anonymized_telemetry=False))

@@ -144,6 +144,20 @@ def local(target):
     return target
 
 
+def local_env() -> None:
+    """chromadb 를 열기 전에 부른다. 컬렉션의 임베딩 클라이언트(httpx → Ollama)는 urllib 을 거치지 않고 프록시 설정을 스스로 읽어, 질의가 프록시로 나간다.
+    NO_PROXY 만 채우면 시스템 프록시 설정이 통째로 무시되므로, 프록시가 있을 때만 그 주소도 함께 적는다."""
+    import urllib.request
+    proxies = urllib.request.getproxies()
+    skip = [h.strip() for h in proxies.get('no', '').split(',') if h.strip()]
+    if '*' in skip or not any(proxies.get(k) for k in ('http', 'https', 'all')):
+        return
+    for kind in ('http', 'https', 'all'):
+        if proxies.get(kind):
+            os.environ.setdefault(kind + '_proxy', proxies[kind])
+    os.environ['no_proxy'] = os.environ['NO_PROXY'] = ','.join(skip + [h for h in ('127.0.0.1', 'localhost', '::1') if h not in skip])
+
+
 def fail_fast(url: str) -> str:
     """local 과 같고, 그 로컬 서버가 꺼져 있으면 urlopen 이 바로 거절받게 한다 — urlopen(fail_fast(url), …).
     윈도우의 루프백 GET 에만 듣는다. 서버가 바쁘거나 적재 중이거나 방금 띄운 것(mark_launch)이면 예전처럼 기다린다.

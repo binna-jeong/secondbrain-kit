@@ -91,6 +91,29 @@ class LocalRequestTest(unittest.TestCase):
         self.assertEqual(bare, outside)
 
 
+class EmbeddingClientTest(unittest.TestCase):
+    """chromadb 의 임베딩 클라이언트는 urllib 이 아니라 환경변수를 직접 읽는다."""
+
+    def env(self, proxies):
+        clean = {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')}
+        with mock.patch.dict(os.environ, clean, clear=True), mock.patch.object(urllib.request, 'getproxies', return_value=proxies):
+            sb_config.local_env()
+            return {k.lower(): v for k, v in os.environ.items() if k.lower().endswith('_proxy')}
+
+    def test_loopback_is_excluded_only_when_there_is_a_proxy(self):
+        self.assertEqual(self.env({}), {})
+        self.assertEqual(self.env({'no': '*', 'http': 'http://p:1'}), {})
+        self.assertEqual(self.env({'http': 'http://p:1', 'no': 'corp.example, 127.0.0.1'}),
+                         {'http_proxy': 'http://p:1', 'no_proxy': 'corp.example,127.0.0.1,localhost,::1'})
+        self.assertEqual(self.env({'http': 'http://p:1', 'https': 'http://p:1'}),   # 시스템 프록시 설정: 바깥 주소는 계속 프록시로
+                         {'http_proxy': 'http://p:1', 'https_proxy': 'http://p:1', 'no_proxy': '127.0.0.1,localhost,::1'})
+
+    def test_every_chroma_client_in_the_kit_uses_it(self):
+        for path in sorted((KIT / 'bin').glob('*.py')):
+            source = path.read_text(encoding='utf-8')
+            self.assertEqual(source.count('chromadb.PersistentClient('), source.count('sb_config.local_env()'), path.name)
+
+
 class RecallMessageTest(unittest.TestCase):
     def test_recall_says_what_to_do_when_the_server_does_not_answer(self):
         """예전에는 파이썬 오류 자취 수십 줄이 그대로 나왔다"""
