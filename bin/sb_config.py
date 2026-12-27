@@ -106,30 +106,53 @@ def worker_base_url() -> str:
 # 훅과 명령이 요청마다 그만큼 멈췄다(2026-12-26 실측 2,036ms). 대기열이 찬 서버의 거절도 똑같이 생겨서, 다시 붙기를 그냥 끄면
 # 바쁜 서버를 꺼진 것으로 잘못 본다(대기열 5·동시 20: 실패 0 → 51%). 그래서 그 포트를 듣는 프로세스가 없을 때만 끈다.
 _FAIL_FAST = set()   # fail_fast 로 부른 (호스트, 포트)
+_LOCAL_OPENER = []   # local 이 urllib 에 끼운 것(한 번만 만든다)
 _FIRST_TRY = 0.03    # 떠 있는 로컬 서버는 1ms 안팎에 붙는다. 이 안에 못 붙을 때만 듣는 프로세스를 찾는다
 _LAUNCH_WAIT = 30    # 서버를 띄운 뒤 이 시간(초)까지는 아직 포트를 잡기 전일 수 있다고 본다
 
 
-def fail_fast(url: str) -> str:
-    """url 을 그대로 돌려주되, 그 로컬 서버가 꺼져 있으면 urlopen 이 바로 거절받게 한다 — urlopen(fail_fast(url), …).
-    윈도우의 루프백 GET 에만 듣는다. 서버가 바쁘거나 적재 중이거나 방금 띄운 것(mark_launch)이면 예전처럼 기다리고, 프록시를 탈지는 urllib 이 그대로 정한다.
-    저장(POST)은 뺐다: 다시 붙어 보는 2초 사이에 재시작한 워커가 돌아와 저장되기도 한다."""
-    if IS_WINDOWS:
+def _is_loopback(host) -> bool:
+    """이 PC 를 가리키는 이름인가(127.0.0.0/8 포함). 127.example.com 같은 바깥 이름은 아니다."""
+    return host in ('localhost', '::1') or bool(host) and host.startswith('127.') and host.replace('.', '').isdigit()
+
+
+def local(target):
+    """target(주소나 Request)을 그대로 돌려주되, 이 PC 의 서버로 가는 요청은 프록시를 거치지 않게 한다 — urlopen(local(x), …).
+    urllib 은 HTTP_PROXY(윈도우는 시스템 프록시 설정도)가 있으면 127.0.0.1 요청까지 프록시로 보낸다. 그러면 프롬프트와 저장할 글이 PC 밖으로 나가고
+    기억 서버에는 닿지도 않는다(2026-12-27). 다른 주소는 그대로 프록시를 쓴다. NO_PROXY 를 채우지 않는 까닭: 그것만 있어도 urllib 이 시스템 프록시 설정을 안 읽는다."""
+    import urllib.parse
+    import urllib.request
+    url = target if isinstance(target, str) else target.full_url
+    if _is_loopback(urllib.parse.urlsplit(url).hostname) and (not _LOCAL_OPENER or urllib.request._opener is not _LOCAL_OPENER[0]):
         import http.client
+
+        class Proxy(urllib.request.ProxyHandler):
+            def proxy_open(self, req, proxy, type):
+                if not _is_loopback(urllib.parse.urlsplit('//' + req.host).hostname):
+                    return super().proxy_open(req, proxy, type)
+
+        class Connection(http.client.HTTPConnection):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._create_connection = _connect
+
+        class Handler(urllib.request.HTTPHandler):
+            def http_open(self, req):
+                return self.do_open(Connection if req.get_method() == 'GET' else http.client.HTTPConnection, req)
+        _LOCAL_OPENER[:] = [urllib.request.build_opener(Proxy, Handler)]
+        urllib.request.install_opener(_LOCAL_OPENER[0])
+    return target
+
+
+def fail_fast(url: str) -> str:
+    """local 과 같고, 그 로컬 서버가 꺼져 있으면 urlopen 이 바로 거절받게 한다 — urlopen(fail_fast(url), …).
+    윈도우의 루프백 GET 에만 듣는다. 서버가 바쁘거나 적재 중이거나 방금 띄운 것(mark_launch)이면 예전처럼 기다린다.
+    저장(POST)은 뺐다: 다시 붙어 보는 2초 사이에 재시작한 워커가 돌아와 저장되기도 한다."""
+    local(url)
+    if IS_WINDOWS:
         import urllib.parse
-        import urllib.request
         u = urllib.parse.urlsplit(url)
         if u.scheme == 'http' and u.hostname in ('127.0.0.1', 'localhost', '::1'):
-            if not _FAIL_FAST:
-                class Connection(http.client.HTTPConnection):
-                    def __init__(self, *args, **kwargs):
-                        super().__init__(*args, **kwargs)
-                        self._create_connection = _connect
-
-                class Handler(urllib.request.HTTPHandler):
-                    def http_open(self, req):
-                        return self.do_open(Connection if req.get_method() == 'GET' else http.client.HTTPConnection, req)
-                urllib.request.install_opener(urllib.request.build_opener(Handler))
             _FAIL_FAST.add((u.hostname, u.port or 80))
     return url
 

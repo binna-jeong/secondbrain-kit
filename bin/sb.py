@@ -71,7 +71,10 @@ def _save(argv):
     project = a.project or _default_project(os.getcwd())
     prov = sb_memory.build_provenance(source='sb-cli', kind=a.kind, origin='sb save',
                                       created_by='agent', content_hash=sb_memory.content_hash(a.text, a.title))
-    obs_id = sb_memory.save_memory(a.text, a.title, project, prov)
+    try:
+        obs_id = sb_memory.save_memory(a.text, a.title, project, prov)
+    except RuntimeError as exc:
+        sys.exit('sb save: %s%s' % (exc, ' — %s' % exc.__cause__ if exc.__cause__ else ''))
     out = {'status': 'ok' if obs_id and obs_id > 0 else 'duplicate', 'id': obs_id,
            'project': project, 'scope': resolve_scope_id(os.getcwd())[0]}
     if '·결정]' in a.title or '결정]' in a.title[:16]:

@@ -142,24 +142,25 @@ class ClosedPortTests(Base):
 
 class ScopeTests(Base):
     def test_only_windows_loopback_http(self):
-        with mock.patch.object(sb_config, 'IS_WINDOWS', False):
+        with mock.patch.object(sb_config, 'IS_WINDOWS', False), mock.patch.object(sb_config, 'local'):   # 프록시 건너뛰기는 test_local_requests 가 본다
             self.assertEqual(sb_config.fail_fast('http://127.0.0.1:9/x'), 'http://127.0.0.1:9/x')
             with mock.patch.object(Path, 'write_bytes') as write:
                 sb_config.mark_launch(9)
             write.assert_not_called()
         with mock.patch.object(sb_config, 'IS_WINDOWS', True):
-            for url in ('http://example.invalid:9/x', 'https://127.0.0.1:9/x', 'http://192.0.2.1:9/x'):
+            for url in ('http://example.invalid:9/x', 'http://192.0.2.1:9/x'):
                 self.assertEqual(sb_config.fail_fast(url), url)
+            self.assertIsNone(urllib.request._opener)
+            self.assertEqual(sb_config.fail_fast('https://127.0.0.1:9/x'), 'https://127.0.0.1:9/x')
         self.assertEqual(sb_config._FAIL_FAST, set())
-        self.assertIsNone(urllib.request._opener)
 
     def test_other_addresses_use_the_standard_connect(self):
         with mock.patch.object(socket, 'create_connection', return_value='sock') as standard:
             self.assertEqual(sb_config._connect(('192.0.2.1', 80), 5), 'sock')
         standard.assert_called_once_with(('192.0.2.1', 80), 5, None)
 
-    def test_proxy_choice_is_unchanged(self):
-        """HTTP_PROXY 가 있으면 로컬 요청도 예전처럼 프록시로 가고, NO_PROXY 에 있으면 바로 간다."""
+    def test_a_proxy_does_not_hide_that_the_server_is_off(self):
+        """HTTP_PROXY 가 있어도 로컬 요청은 프록시로 가지 않는다. NO_PROXY 가 있든 없든 꺼진 서버는 꺼진 것으로 나온다."""
         seen, port = self.serve()
         url = self.closed_url()
         clean = {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')}
@@ -169,14 +170,13 @@ class ScopeTests(Base):
                     mock.patch.object(urllib.request, '_opener', None), mock.patch.object(sb_config, '_FAIL_FAST', set()):
                 del seen[:]
                 with mock.patch.dict(os.environ, proxy, clear=True):
-                    with urllib.request.urlopen(sb_config.fail_fast(url), timeout=5) as r:
-                        self.assertEqual(r.read(), b'ok')
-                self.assertEqual(seen, [url])
+                    self.assertIsInstance(self.failure(url), OSError)
+                self.assertEqual(seen, [])
                 urllib.request._opener = None
                 sb_config._FAIL_FAST.clear()
                 with mock.patch.dict(os.environ, {**proxy, 'NO_PROXY': '127.0.0.1'}, clear=True):
                     self.assertIsInstance(self.failure(url), OSError)
-                self.assertEqual(seen, [url])
+                self.assertEqual(seen, [])
 
     def test_every_waiting_call_uses_it(self):
         """서버가 꺼졌을 때 사람이나 훅이 기다리는 곳은 모두 fail_fast 를 거친다. 저장은 거치지 않는다."""

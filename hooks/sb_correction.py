@@ -46,7 +46,7 @@ def classify(prompt: str, conf: dict) -> dict:
     if conf["key"]:
         headers["Authorization"] = "Bearer " + conf["key"]
     req = urllib.request.Request(conf["url"], data=json.dumps(body).encode(), headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with urllib.request.urlopen(sb_config.local(req), timeout=60) as r:
         content = json.loads(r.read())["choices"][0]["message"]["content"] or ""
     return json.JSONDecoder().raw_decode(content[content.find("{"):])[0]
 

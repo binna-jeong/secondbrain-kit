@@ -108,6 +108,7 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 - 경로·포트·실행파일은 반드시 `sb_config`를 거친다(하드코딩 금지). 파일 잠금은 `sb_lock`(fcntl 직접 사용 금지).
 - 맥·윈도우 양쪽을 생각한다: 경로 구분자, `os.pathsep`, 셸 차이, Codex `commandWindows`(윈도우 Codex는 `cmd.exe /C "<명령>"`으로 실행 — 역슬래시 경로, 공백 있을 때만 따옴표).
 - 훅은 어떤 오류에도 exit 0 — 세션을 막지 않는다.
+- 이 PC 의 서버(워커·회수 서버·Ollama)를 부를 때는 `urlopen(sb_config.local(주소))`로 부른다. 그냥 부르면 프록시가 설정된 PC 에서 프롬프트와 저장할 글이 프록시로 나간다(`tests/test_local_requests.py`가 지킨다).
 - 훅에서 닿는 코드는 표준 라이브러리만 쓴다(윈도우 훅은 site-packages가 없는 기본 파이썬으로 뜬다). 자식 파이썬은 `sys.executable`이 아니라 `sb_config.python_exe()`, git은 `sb_config.git_exe()`로 띄운다. `tests/test_exec_hooks.py`가 지킨다.
 - Codex 훅 명령 문자열을 바꾸면 해시가 바뀌어 **재신뢰가 필요**하다(설치기가 처리). Codex hooks.json 항목은 기존 배열의 **맨 끝에만** 추가(신뢰 키가 인덱스 기반).
 - 테스트: `~/.secondbrain/.venv/bin/python -m unittest discover -s tests -t .` (세션 환경변수 `SB_STATE_BRIEFING`이 새면 일부 테스트가 깨진다 — `env -u SB_STATE_BRIEFING`으로 실행).

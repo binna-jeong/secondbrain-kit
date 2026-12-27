@@ -81,7 +81,7 @@ CHROMA_LOG_PATTERNS = ('circuit breaker open', 'prewarm failed', 'Chroma search 
 
 def _get(url: str, timeout: float = 2.0) -> Optional[int]:
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with urllib.request.urlopen(sb_config.local(url), timeout=timeout) as r:
             return r.status
     except Exception:  # noqa: BLE001
         return None
@@ -164,7 +164,7 @@ def ensure_worker(wait: float = 30.0) -> bool:
 def worker_pid() -> Optional[int]:
     """워커 /api/health 응답의 pid. 응답이 없거나 pid 를 못 읽으면 None."""
     try:
-        with urllib.request.urlopen(sb_config.worker_base_url() + '/api/health', timeout=2.0) as r:
+        with urllib.request.urlopen(sb_config.local(sb_config.worker_base_url() + '/api/health'), timeout=2.0) as r:
             pid = json.loads(r.read().decode('utf-8')).get('pid')
     except Exception:  # noqa: BLE001
         return None
@@ -563,7 +563,7 @@ def check_recall(db) -> Dict[str, Any]:
     got, err, slow = None, None, False
     for timeout in (5, 15):   # 한 번 더: 부하·콜드부팅으로 5초를 넘긴 것만으로 '실패' 경고를 띄우지 않는다
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as r:
+            with urllib.request.urlopen(sb_config.local(url), timeout=timeout) as r:
                 got = [it.get('id') for it in json.loads(r.read().decode('utf-8')).get('items', [])]
             break
         except Exception as e:  # noqa: BLE001
@@ -586,7 +586,7 @@ def check_reranker() -> Dict[str, Any]:
         import sb_recalld
         if not sb_recalld.is_up():
             return {'ok': True, 'skipped': 'recalld down'}
-        with urllib.request.urlopen(sb_recalld.base_url() + '/health', timeout=3) as r:
+        with urllib.request.urlopen(sb_config.local(sb_recalld.base_url() + '/health'), timeout=3) as r:
             h = json.loads(r.read().decode('utf-8'))
     except Exception as e:  # noqa: BLE001
         return {'ok': True, 'skipped': 'health unavailable: {}'.format(type(e).__name__)}
@@ -629,7 +629,7 @@ def check_recall_vectors() -> Dict[str, Any]:
         return {'ok': True, 'skipped': 'hybrid off by setting'}
     try:
         import sb_recalld
-        with urllib.request.urlopen(sb_recalld.base_url() + '/health', timeout=3) as r:
+        with urllib.request.urlopen(sb_config.local(sb_recalld.base_url() + '/health'), timeout=3) as r:
             h = json.loads(r.read().decode('utf-8'))
     except Exception as e:  # noqa: BLE001 — 서버가 꺼진 것은 'recall' 점검이 본다
         return {'ok': True, 'skipped': 'health unavailable: {}'.format(type(e).__name__)}
@@ -657,7 +657,7 @@ def gate_server_state(port, home, timeout: float = 4) -> str:
     'ready' 받음 | 'off' 꺼짐 | 'old' 옛 코드로 떠 있음 | 'other' 다른 SB_HOME 을 씀 | 'unknown' 답이 없음(적재 중)이거나 다른 프로그램.
     윈도우는 닫힌 포트의 거절까지 약 2초 걸려, timeout 이 그보다 짧으면 꺼진 서버도 'unknown' 이다."""
     try:
-        with urllib.request.urlopen('http://127.0.0.1:{}/health'.format(port), timeout=timeout) as r:
+        with urllib.request.urlopen(sb_config.local('http://127.0.0.1:{}/health'.format(port)), timeout=timeout) as r:
             h = json.loads(r.read().decode('utf-8'))
     except Exception as e:  # noqa: BLE001 — 서버 없음·적재 중·다른 프로그램
         return 'off' if isinstance(getattr(e, 'reason', e), ConnectionRefusedError) else 'unknown'

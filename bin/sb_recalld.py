@@ -37,6 +37,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from contextlib import closing
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1285,8 +1286,13 @@ def query(text, project, limit, as_json, port=None):
         while time.time() < deadline and not is_up(port):
             time.sleep(0.5)
     url = base_url(port) + '/recall?' + urllib.parse.urlencode({'q': text, 'project': project, 'limit': str(limit)})
-    with urllib.request.urlopen(sb_config.fail_fast(url), timeout=10) as r:
-        d = json.loads(r.read().decode('utf-8'))
+    try:
+        with urllib.request.urlopen(sb_config.fail_fast(url), timeout=10) as r:
+            d = json.loads(r.read().decode('utf-8'))
+    except (OSError, HTTPException, ValueError) as exc:   # 꺼짐·적재 중·바쁨. 오류 자취 대신 무엇을 하면 되는지 알린다
+        print('[recall] 회수 서버가 답하지 않습니다(%s). 방금 띄웠으면 30초쯤 뒤에 다시 실행하고, 계속 이러면 sb health 로 봅니다.\n'
+              "         서버 없이 찾기: sb search '<검색어>' --global --no-vector" % str(getattr(exc, 'reason', exc))[:120], file=sys.stderr)
+        return 1
     if as_json:
         print(json.dumps(d, ensure_ascii=False))
         return 0
@@ -1326,7 +1332,7 @@ def main():
         return query(a.text, project, a.limit, a.json, a.port)
     if a.cmd == 'stop':
         try:
-            urllib.request.urlopen(base_url(a.port) + '/shutdown', timeout=3).read()
+            urllib.request.urlopen(sb_config.local(base_url(a.port) + '/shutdown'), timeout=3).read()
             print('stopped')
         except Exception:  # noqa: BLE001
             print('not running')

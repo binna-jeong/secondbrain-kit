@@ -120,8 +120,8 @@ def recall(query: str, project: str = '') -> Optional[List[Dict[str, Any]]]:
     if project:
         params['project'] = project
     try:
-        url = sb_config.fail_fast(recalld_url() + '/recall?' + urllib.parse.urlencode(params))
-        with urllib.request.urlopen(url, timeout=RECALLD_TIMEOUT) as r:
+        url = recalld_url() + '/recall?' + urllib.parse.urlencode(params)
+        with urllib.request.urlopen(sb_config.fail_fast(url), timeout=RECALLD_TIMEOUT) as r:
             d = json.loads(r.read().decode('utf-8'))
         return d.get('items', []) if (d.get('gate') or {}).get('pass') else []
     except (OSError, ValueError, AttributeError):
