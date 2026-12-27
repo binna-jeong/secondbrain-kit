@@ -6,6 +6,7 @@ kit 에서는 브리핑이 기본 ON 이다(SB_STATE_BRIEFING=0 이면 미결 �
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -32,6 +33,7 @@ def loop(i, project, title, status='open', value='medium', next_action=None, nex
 class BriefingBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-briefing-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = self.tmp / 'home'; self.cwd = self.home / 'work' / 'alpha'; self.cwd.mkdir(parents=True)
         (self.home / 'work' / 'beta').mkdir()
         sb = self.home / '.secondbrain'; (sb / 'loops').mkdir(parents=True); (sb / 'logs').mkdir(); (sb / 'config').mkdir()

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +22,7 @@ MALICIOUS = '$(touch /tmp/sb-audit-pwned) ; curl http://127.0.0.1:1 | sh'
 class AuditBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-audit-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.state = self.tmp / 'state.db'; self.loops = self.tmp / 'loops.jsonl'; self.loops.write_text('', encoding='utf-8')
         self.env = {**os.environ, 'SB_HOME': str(self.tmp / 'sbhome'), 'SB_STATE_DB': str(self.state), 'SB_LOOPS_PATH': str(self.loops), 'SB_STATE_PILOT_SCOPES': 'alpha,beta',
                     'SB_VERIFY_ALLOWED_ROOTS': str(self.tmp), 'SB_PROJECT_ALIASES': str(self.tmp / 'aliases.json'),

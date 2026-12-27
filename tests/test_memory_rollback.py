@@ -8,6 +8,7 @@
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +38,7 @@ class RollbackTests(unittest.TestCase):
     def setUp(self):
         self.assertTrue(BASELINE_ROOT.is_dir(), 'frozen baseline root missing: %s' % BASELINE_ROOT)
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-rollback-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.db = self.tmp / 'state.db'
         self.sb_home = self.tmp / 'sbhome'
         os.environ.update({'SB_HOME': str(self.sb_home), 'SB_STATE_DB': str(self.db), 'SB_STATE_PILOT_SCOPES': 'alpha', 'SB_VERIFY_ALLOWED_ROOTS': str(self.tmp),
