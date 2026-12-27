@@ -32,6 +32,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from collections import Counter
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -723,14 +724,23 @@ class Engine:
         return list(dict.fromkeys(toks))
 
     def _search(self, conn, match, project, limit):
-        sql = 'SELECT obs_id, bm25(ko_fts), project, body FROM ko_fts WHERE ko_fts MATCH ?'
-        params = [match]
+        """bm25 상위 limit 건. MATCH·bm25 는 기록 대부분(운영 중앙 13만 건)을 훑어 비싸므로 같은 연결·같은 match 에서는
+        한 번만 하고(임시 표), 프로젝트용·전체용 두 번째 호출이 그 번호·점수를 다시 쓴다. 본문은 뽑힌 행만 읽는다."""
+        if not conn.in_transaction:
+            conn.execute('BEGIN')   # 훑기와 본문 읽기가 같은 시점을 보게 한다(ro 연결 — 닫힐 때 끝난다)
+        hits = 'hits_%08x' % zlib.crc32(match.encode('utf-8'))
+        conn.execute('CREATE TEMP TABLE IF NOT EXISTS %s AS SELECT rowid AS r, bm25(ko_fts) AS s FROM ko_fts WHERE ko_fts MATCH ?' % hits,
+                     (match,))
+        sql, params = 'SELECT h.r, h.s FROM temp.%s h' % hits, []
         if project:
             tags = [project] if isinstance(project, str) else list(project)
-            sql += ' AND project IN (%s)' % ','.join('?' * len(tags))
+            sql += ' JOIN ko_docs d ON d.obs_id = h.r WHERE d.project IN (%s)' % ','.join('?' * len(tags))
             params += tags
-        sql += ' ORDER BY bm25(ko_fts), obs_id LIMIT ?'
-        return conn.execute(sql, [*params, limit]).fetchall()
+        top = conn.execute(sql + ' ORDER BY h.s, h.r LIMIT ?', [*params, limit]).fetchall()
+        ids = [r for r, _s in top]
+        full = {row[0]: row[1:] for row in conn.execute(
+            'SELECT rowid, obs_id, project, body FROM ko_fts WHERE rowid IN (%s)' % ','.join('?' * len(ids)), ids)} if ids else {}
+        return [(full[r][0], s, full[r][1], full[r][2]) for r, s in top if r in full]
 
     def recall(self, query, project, limit):
         began, laps = time.time(), [time.perf_counter()]

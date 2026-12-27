@@ -3,12 +3,14 @@
 
 import json
 import os
+import random
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -435,6 +437,60 @@ class EngineHybridTests(unittest.TestCase):
         self.assertEqual([it['id'] for it in d['items']], [11])
         self.assertEqual(d['gate']['matched'], 1)    # '거래처 메모'에는 '거래처'만 있다
         self.assertFalse(d['gate']['pass'])
+
+
+class SearchOnceTests(unittest.TestCase):
+    """_search 는 한 연결에서 같은 match 를 한 번만 훑는다. 결과는 FTS 에 바로 물은 것과 같아야 한다."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        env = patch.dict(os.environ, {'SB_CLAUDE_MEM_DB': str(Path(temp.name) / 'source.sqlite'),
+                                      'SB_KO_INDEX': str(Path(temp.name) / 'index.sqlite')})
+        env.start()
+        self.addCleanup(env.stop)
+        import sb_fts_ko
+        self.open = lambda create=False: closing(sb_fts_ko.open_index(create=create))
+        self.engine = sb_recalld.Engine.__new__(sb_recalld.Engine)
+        rng, words = random.Random(7), ['계약', '단가', '거래처', '배포', '색인', '회의', '메모']
+        with self.open(create=True) as conn, conn:
+            for i in range(1, 301):   # 열에 하나는 글이 똑같아 점수가 같은 행이 된다
+                self.add(conn, i, rng.choice(['work', 'home', 'lab']),
+                         '계약 단가' if i % 10 == 0 else ' '.join(rng.choices(words, k=rng.randint(2, 12))))
+
+    @staticmethod
+    def add(conn, i, project, body) -> None:
+        conn.execute('INSERT INTO ko_docs VALUES (?, ?, ?, ?, ?)', (i, project, '', '', 0))
+        conn.execute('INSERT INTO ko_fts(rowid, obs_id, project, body) VALUES (?, ?, ?, ?)', (i, i, project, body))
+
+    @staticmethod
+    def direct(conn, match, project, limit):
+        tags = [project] if isinstance(project, str) else project or []
+        only = ' AND project IN (%s)' % ','.join('?' * len(tags)) if tags else ''
+        return conn.execute('SELECT obs_id, bm25(ko_fts), project, body FROM ko_fts WHERE ko_fts MATCH ?' + only
+                            + ' ORDER BY bm25(ko_fts), obs_id LIMIT ?', [match, *tags, limit]).fetchall()
+
+    def test_same_rows_scores_and_order_as_a_direct_query(self) -> None:
+        for match in ('"계약" OR "단가"', '"색인"', '"없는말"', '"계약" OR "거래처" OR "배포" OR "회의"'):
+            for project in (None, 'work', ['work', 'lab'], ['nowhere']):
+                for limit in (1, 7, 1000):
+                    with self.subTest(match=match, project=project, limit=limit), self.open() as a, self.open() as b:
+                        self.assertEqual(self.engine._search(a, match, project, limit), self.direct(b, match, project, limit))
+
+    def test_second_search_neither_scans_again_nor_sees_newer_rows(self) -> None:
+        with self.open() as conn:
+            sql = []
+            conn.set_trace_callback(sql.append)   # bm25 는 맞은 글마다 docsize 표를 읽는다 — 그 수가 곧 훑은 글 수다
+            self.engine._search(conn, '"색인"', ['work'], 5)
+            self.assertGreater(sum('docsize' in q for q in sql), 50)
+            sql.clear()
+            with self.open(create=True) as other, other:
+                self.add(other, 999, 'work', '색인 ' * 40)
+            again = [r[0] for r in self.engine._search(conn, '"색인"', None, 1000)]
+            self.assertEqual(sum('docsize' in q for q in sql), 0)
+            self.assertNotIn(999, again)   # 프로젝트용과 전체용이 같은 시점을 본다
+        with self.open() as conn:          # 새 연결은 새로 훑는다
+            self.assertIn(999, [r[0] for r in self.engine._search(conn, '"색인"', None, 1000)])
 
 
 class IncrementalSyncTests(unittest.TestCase):
