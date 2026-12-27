@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -20,6 +21,7 @@ PY = sys.executable
 class StateOpsBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='sb-state-ops-'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.db = self.tmp / 'state.db'
         self.env_patch = {'SB_HOME': str(self.tmp / 'sbhome'), 'SB_STATE_DB': str(self.db), 'SB_STATE_PILOT_SCOPES': 'proj-a,proj-b,a:b,a',
                           'SB_VERIFY_ALLOWED_ROOTS': str(self.tmp), 'SB_PROJECT_ALIASES': str(self.tmp / 'aliases.json'),
@@ -181,6 +183,7 @@ class CandidateGateTests(StateOpsBase):
 
     def test_allowed_roots_split_on_os_pathsep_and_default_to_sb_home(self):
         other = Path(tempfile.mkdtemp(prefix='sb-state-ops-other-'))
+        self.addCleanup(shutil.rmtree, other, ignore_errors=True)
         ev = other / 'ev.txt'; ev.write_text('staging-2\n', encoding='utf-8')
         r = self.propose()
         os.environ['SB_VERIFY_ALLOWED_ROOTS'] = os.pathsep.join([str(self.tmp), str(other)])
