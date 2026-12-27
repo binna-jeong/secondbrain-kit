@@ -93,13 +93,14 @@ def claude_mem_project(session_id: str, cwd: str) -> str:
             return str(row[0])
     except Exception:
         pass
+    git = sb_config.git_exe()
     try:
         top = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            [git, "-C", cwd, "rev-parse", "--show-toplevel"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, timeout=1, check=True).stdout.strip()
         common = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--git-common-dir"],
+            [git, "-C", cwd, "rev-parse", "--git-common-dir"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, timeout=1, check=True).stdout.strip()
         common = os.path.realpath(os.path.abspath(os.path.join(cwd, common)))
@@ -932,9 +933,17 @@ def spawn_correction_check(sid: str, prompt: str, cwd: str) -> None:
         return
     import subprocess
     script = str(Path(__file__).resolve().parent / "sb_correction.py")
+    try:   # 판정 LLM 설정이 없으면 판정기는 켜지자마자 끝난다 — 띄우지 않는다. 설정을 못 읽으면 예전처럼 띄워 판정기가 정하게 둔다
+        sys.path.insert(0, os.path.dirname(script))
+        from sb_correction import _llm_conf
+        conf = _llm_conf()
+        if not (conf["url"] and conf["model"]):
+            return
+    except Exception:
+        pass
     try:
         flags = {"start_new_session": True} if os.name != "nt" else {"creationflags": 0x00000200 | 0x08000000}   # NEW_GROUP | NO_WINDOW — DETACHED 는 창이 뜬다
-        p = subprocess.Popen([sys.executable, script], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        p = subprocess.Popen([sb_config.python_exe(), script], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, **flags)
         if p.stdin:
             p.stdin.write(json.dumps({"sid": sid, "prompt": prompt[:800], "cwd": cwd}, ensure_ascii=False).encode("utf-8"))
@@ -1005,6 +1014,25 @@ def emit(ctx: str) -> None:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": ctx}}))  # ASCII 이스케이프(윈도우 인코딩)
 
 
+def drop_old_state(cutoff: float) -> None:
+    """STATE_DIR 에서 cutoff 보다 오래된 파일을 지운다. 윈도우의 scandir 는 폴더를 읽을 때 수정 시각까지 함께 받아 파일마다 묻지 않는다.
+    그 값은 늦게 갱신될 수 있어, 오래돼 보이는 것만 파일에 직접 물어 확인하고 지운다."""
+    old = []
+    with os.scandir(STATE_DIR) as entries:
+        for e in entries:
+            try:
+                if e.stat().st_mtime < cutoff:
+                    old.append(e.path)
+            except OSError:
+                pass
+    for path in old:
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def main():
     try:
         raw = json.loads(sys.stdin.read() or "{}")
@@ -1050,14 +1078,7 @@ def main():
     project = claude_mem_project(sid, str(raw.get("cwd") or ""))
     state_path = state_file(sid, ".json")
     if not os.path.exists(state_path):   # 새 세션일 때만: 오래된 세션 상태 파일 정리
-        cutoff = time.time() - STATE_TTL_DAYS * 86400
-        for name in os.listdir(STATE_DIR):
-            fp = os.path.join(STATE_DIR, name)
-            try:
-                if os.path.getmtime(fp) < cutoff:
-                    os.remove(fp)
-            except OSError:
-                pass
+        drop_old_state(time.time() - STATE_TTL_DAYS * 86400)
     lk = _Locked(state_path)
     try:
         lk.__enter__()

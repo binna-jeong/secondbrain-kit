@@ -46,7 +46,7 @@ class Stage(NamedTuple):
 
 
 def build_stages(with_consolidate: bool = False) -> List[Stage]:
-    py = sys.executable
+    py = sb_config.python_exe()
     stages = [
         # --verify: 매시간 build 는 원장 지문이 같으면 대조를 건너뛴다. 지문이 놓친 것이 있으면 여기서 고치고 로그에 남는다.
         Stage('ko-index', [py, str(BIN / 'sb_fts_ko.py'), 'build', '--verify'], 900),

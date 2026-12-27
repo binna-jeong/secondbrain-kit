@@ -130,6 +130,32 @@ def write_json(path: Path, data: dict) -> None:
     os.replace(tmp, path)  # 원자적 교체 — 중간에 끊겨도 반쪽 JSON 이 남지 않는다
 
 
+def base_python() -> str:
+    """venv 의 python.exe(껍데기)가 다시 띄우는 진짜 파이썬. 없으면 ''. 경로는 pyvenv.cfg 의 home 철자 그대로 쓴다 — uv 가 관리하는
+    파이썬의 home 은 마이너 판 링크라서, 링크를 풀어 패치 판 폴더를 적으면 uv 가 파이썬을 올릴 때 venv 는 살고 훅만 죽는다.
+    스토어 파이썬(WindowsApps)은 앱 실행 별칭이라 셸 없이 띄울 수 있다고 볼 수 없어 쓰지 않는다."""
+    try:
+        m = re.search(r'^home\s*=\s*(.+?)\s*$', (VENV / 'pyvenv.cfg').read_text(encoding='utf-8'), re.M)
+    except (OSError, ValueError):
+        return ''
+    exe = Path(m.group(1)) / 'python.exe' if m else None
+    return str(exe) if exe and exe.is_file() and 'windowsapps' not in str(exe).lower() else ''
+
+
+def base_python_argv() -> list:
+    """키트 스크립트를 venv 껍데기 없이 띄우는 [실행 파일, 옵션…]. 기본 파이썬이 없거나 실제로 돌려 봐서 안 되면 [].
+      -S                site-packages 를 보지 않는다 — 기본 파이썬이나 사용자 폴더에 깔린 패키지가 섞이지 않게(venv 와 같은 격리)
+      -X sb_python=…    자식을 띄울 venv 파이썬(sb_config.python_exe). 키트 폴더를 옮긴 뒤의 옛 훅을 _is_ours 가 알아보는 표식이기도 하다"""
+    base = base_python()
+    argv = [base, '-S', '-X', 'sb_python=%s' % VPY]
+    try:   # 키트가 쓰는 표준 모듈까지 읽어 본다
+        ok = base and subprocess.run(argv + ['-c', 'import ctypes, sqlite3, ssl, urllib.request'], stdin=subprocess.DEVNULL,
+                                     capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    return argv if ok else []
+
+
 def py_cmd(script: str, *args: str) -> str:
     parts = ['"%s"' % posix(VPY), '"%s"' % posix(KIT / script)] + list(args)
     return ' '.join(parts)
@@ -547,6 +573,13 @@ OUR_HOOK_SCRIPTS = ('hooks/session_context.py', 'hooks/sb_recall.py', 'hooks/rec
                     'hooks/sb_error_recall.py')
 
 
+def _hook_text(hook: dict) -> str:
+    """훅 하나를 한 줄로 편 것. exec 형식(args 가 있으면 셸 없이 바로 띄운다)은 command 에 실행 파일만 있어, 키트 훅인지·어느 스크립트인지는
+    args 까지 봐야 안다."""
+    command, args = str(hook.get('command') or ''), hook.get('args')
+    return ' '.join('"%s"' % x for x in [command] + args) if isinstance(args, list) else command
+
+
 def _is_ours(command: str) -> bool:
     """우리 훅인가: 현재 kit 경로를 담았거나, 키트 venv 파이썬으로 우리 훅 스크립트를 부른다(키트 폴더를 옮긴 뒤의 옛 항목)."""
     c = posix(command)
@@ -559,7 +592,7 @@ def _strip_ours(hooks: dict) -> dict:
     for event, groups in (hooks or {}).items():
         kept = []
         for g in groups:
-            hs = [h for h in g.get('hooks', []) if not _is_ours(h.get('command', ''))]
+            hs = [h for h in g.get('hooks', []) if not _is_ours(_hook_text(h))]
             if hs:
                 kept.append(dict(g, hooks=hs))
         if kept:
@@ -601,7 +634,7 @@ def _find_equivalent(hooks: dict, event: str, command: str):
     loose = None
     for g in hooks.get(event, []):
         for h in g.get('hooks', []):
-            c = h.get('command', '')
+            c = _hook_text(h)
             if _is_ours(c) or not stems & _script_stems(c):
                 continue
             if py & _script_stems(c, 'py'):
@@ -629,6 +662,63 @@ def _add(hooks: dict, event: str, matcher, command: str, timeout: int) -> None:
     hooks.setdefault(event, []).append(group)
 
 
+# exec 형식(args)은 Claude Code 2.1.139 에 들어왔다(공식 CHANGELOG). 그 전 판은 모르는 args 를 버리고 command 만 셸로 돌린다고 보고 대비한다(미확인).
+MIN_CLAUDE_FOR_EXEC_HOOK = (2, 1, 139)
+# 키트가 거는 Claude 훅의 스크립트와 인자
+CLAUDE_HOOK_ARGV = (('hooks/session_context.py', '--harness', 'claude'), ('hooks/sb_recall.py',), ('hooks/sb_error_recall.py',),
+                    ('hooks/recall_gate.py',))
+
+
+def exec_hook_python(cur: dict, version: tuple) -> list:
+    """exec 형식 훅의 [실행 파일, 파이썬 옵션…]. []면 지금까지의 셸 문자열로 둔다.
+    윈도우의 셸 문자열은 이벤트마다 프로세스 4개를 만든다(bash 껍데기 → bash → venv 껍데기 → 파이썬). 셸과 껍데기를 빼면 1개다.
+    맥·리눅스는 그대로 둔다: venv 파이썬이 링크라 껍데기가 없고 sh 는 몇 ms 이며, Stop 은 파이썬을 안 띄우는 stop_gate_cmd 가 더 빠르다.
+    command 는 역슬래시 경로로 둔다. args 를 모르는 옛 판이 command 만 셸로 돌려도 bash 가 역슬래시를 지워 '없는 명령'(127)으로 바로 끝난다.
+    / 로 적으면 파이썬이 떠서 훅 입력(JSON)을 프로그램으로 읽는다."""
+    off = (cur.get('env') or {}).get('SB_HOOK_EXEC', os.environ.get('SB_HOOK_EXEC', '1'))
+    if not IS_WIN or str(off) == '0' or version < MIN_CLAUDE_FOR_EXEC_HOOK or not VPY.exists():
+        return []
+    return base_python_argv() or [str(VPY)]
+
+
+def _use_exec_form(hooks: dict, python: list) -> None:
+    """방금 건 키트 명령 훅을 셸 문자열에서 exec 형식으로 바꾼다(HTTP 훅·사용자 훅은 그대로)."""
+    forms = {py_cmd(*a): a for a in CLAUDE_HOOK_ARGV}
+    forms[stop_gate_cmd()] = ('hooks/recall_gate.py',)   # 표식이 없으면 끝내는 판정은 스크립트도 똑같이 한다
+    for h in [h for groups in hooks.values() for g in groups for h in g.get('hooks', [])]:
+        argv = forms.get(str(h.get('command')))
+        if python and argv:
+            h.update(command=python[0], args=python[1:] + [str(KIT / argv[0])] + list(argv[1:]))
+
+
+def _kit_commands(hooks: dict):
+    """키트가 건 명령 훅마다 ((이벤트, 스크립트 이름들), 훅)."""
+    for event, groups in (hooks or {}).items():
+        for h in (h for g in groups for h in g.get('hooks', [])):
+            if h.get('type', 'command') == 'command' and _is_ours(_hook_text(h)):
+                yield (event, frozenset(_script_stems(_hook_text(h)))), h
+
+
+def _seconds(hook: dict):
+    value = hook.get('timeout')
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def _keep_tuning(old: dict, new: dict) -> None:
+    """사용자가 키트 훅에 손으로 넣은 async 와 키트 값보다 긴 timeout 을 새 항목에 이어 붙인다 — 재설치가 말없이 되돌리지 않게.
+    짧은 timeout 은 잇지 않는다: 예전 키트의 짧은 값과 구분할 수 없고, 짧으면 훅 결과가 통째로 버려진다."""
+    was = {}
+    for key, h in _kit_commands(old):
+        a, t = was.get(key, (False, 0))
+        was[key] = (a or h.get('async') is True, max(t, _seconds(h)))
+    for key, h in _kit_commands(new):
+        a, t = was.get(key, (False, 0))
+        kept = dict({'async': True} if a else {}, **({'timeout': t} if t > _seconds(h) else {}))
+        if kept:
+            h.update(kept)
+            say('  직접 고친 값 유지: %s %s' % (key[0], ', '.join('%s=%s' % kv for kv in kept.items())))
+
+
 # 세션 시작·회수 훅의 실행 제한(초). 저사양 윈도우에서 파이썬 기동만 2~9초(2026-09-27 8초→15초)이고, 회수 훅 안의 대기는
 # recalld 5초(2026-11-22 3→5초) + 워커 폴백 3초다. 15초는 여유가 없어, claude-mem 워커 콜드부팅이 CPU·디스크를 같이 쓰는 순간에는
 # 넘겨서 결과가 통째로 버려졌다(실패 안내도 못 남단다, 이슈 #12). 훅 안의 대기는 따로 끊기므로 평소 속도는 그대로다.
@@ -650,12 +740,14 @@ def claude_hooks(args) -> None:
     say('\n[6] Claude Code 훅')
     path = HOME / '.claude' / 'settings.json'
     cur = read_json(path)
-    hooks = _strip_ours(cur.get('hooks', {}))
+    old = cur.get('hooks', {})
+    hooks = _strip_ours(old)
     _add(hooks, 'SessionStart', 'startup|resume|clear|compact',
          py_cmd('hooks/session_context.py', '--harness', 'claude'), HOOK_TIMEOUT)
     _add(hooks, 'UserPromptSubmit', None, py_cmd('hooks/sb_recall.py'), HOOK_TIMEOUT)
     # 도구 실패 시 같은 오류를 다룬 과거 기록 회수(세션 해시로 on/control 무작위 대조, 2026-10-21)
-    if claude_version() >= MIN_CLAUDE_FOR_FAILURE_HOOK:
+    version = claude_version()
+    if version >= MIN_CLAUDE_FOR_FAILURE_HOOK:
         _add(hooks, 'PostToolUseFailure', None, py_cmd('hooks/sb_error_recall.py'), 8)
     else:
         say('  건너뜀: 오류 회수 훅(PostToolUseFailure)은 Claude Code %s 이상에서만 등록'
@@ -666,6 +758,10 @@ def claude_hooks(args) -> None:
     _add(hooks, 'Stop', None, stop_gate_cmd(), 5)  # 과거 맥락 질문에 회상 없이 끝내면 1회 되돌림(표식 있을 때만 파이썬)
     _add(hooks, 'SubagentStart', None, gate, 5)   # 서브에이전트에 기록층 사용법 주입
     cur['hooks'] = hooks
+    python = exec_hook_python(cur, version)
+    _use_exec_form(hooks, python)
+    _keep_tuning(old, hooks)
+    say('  명령 훅 형식: ' + ('셸 없이 바로 실행 — ' + python[0] if python else '셸 문자열'))
     env = cur.setdefault('env', {})
     env.setdefault('SB_HOME', str(SB_HOME))
     write_json(path, cur)

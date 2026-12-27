@@ -236,7 +236,7 @@ def _has_kit_hook(path: Path, event: str) -> bool:
     except (OSError, ValueError):
         return False
     kit = str(KIT).replace('\\', '/')
-    return any(kit in str(h.get('command', '')).replace('\\', '/') for g in hooks.get(event, []) for h in g.get('hooks', []))
+    return any(kit in install.posix(install._hook_text(h)) for g in hooks.get(event, []) for h in g.get('hooks', []))
 
 
 # 이벤트별 키트 훅 스크립트 — 설치기 claude_hooks() 와 같은 구성
@@ -268,16 +268,53 @@ def _claude_hook_status(path: Path, event: str) -> tuple:
     return ('✅' if found[1] else '⚠'), found[0]
 
 
+def _kit_exec_hooks(path: Path) -> dict:
+    """{이벤트: 명령줄} — exec 형식(args)으로 건 키트 훅."""
+    try:
+        hooks = json.loads(path.read_text(encoding='utf-8')).get('hooks', {})
+    except (OSError, ValueError):
+        return {}
+    return {e: [str(h.get('command'))] + h['args'] for e, groups in hooks.items() for g in groups for h in g.get('hooks', [])
+            if isinstance(h.get('args'), list) and install._is_ours(install._hook_text(h))}
+
+
+def check_hook_python(path: Path):
+    """셸 없이 바로 띄우는 훅(윈도우)의 실행 파일. 어긋나면 훅이 통째로 안 돌고, 훅이 안 도니 세션에서는 알릴 수도 없다."""
+    name, version, hooks = 'Claude 훅 실행 파일', install.claude_version(), _kit_exec_hooks(path)
+    if not hooks:
+        try:
+            cur = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            cur = {}
+        if any(_has_kit_hook(path, e) for e in cur.get('hooks', {})) and install.exec_hook_python(cur, version):
+            rec('⚠', name, '옛 셸 형식 — 이벤트마다 프로세스 4개. install.py 를 다시 실행하면 1개로 줄어듦')
+        return None
+    if (0,) < version < install.MIN_CLAUDE_FOR_EXEC_HOOK:
+        return rec('❌', name, 'Claude Code %s 미만은 이 형식(args)을 몰라 훅이 안 돈다 — install.py 재실행'
+                   % '.'.join(map(str, install.MIN_CLAUDE_FOR_EXEC_HOOK)))
+    exes = {a[0] for a in hooks.values()} | {x.split('=', 1)[1] for a in hooks.values() for x in a if x.startswith('sb_python=')}
+    gone = sorted(x for x in exes if not Path(x).is_file())
+    if gone:
+        how = 'install.py 재실행' if install.base_python() else 'venv 가 기대던 파이썬이 없어졌다. %s 폴더를 지우고 install.py 재실행' % VPY.parent.parent
+        return rec('❌', name, '없음: %s — 훅이 돌지 않는다. %s' % (', '.join(gone), how))
+    other = sorted({a[0] for a in hooks.values()} - {install.base_python(), str(VPY)})
+    if other:
+        return rec('⚠', name, 'venv 의 기본 파이썬과 다름: %s — venv 를 다시 만들었으면 install.py 재실행' % ', '.join(other))
+    return rec('✅', name, ', '.join(sorted({a[0] for a in hooks.values()})))
+
+
 def check_recall_smoke():
-    """등록만 보지 않고 실제로 돌려 본다 — 한국어 프롬프트가 깨지면 회수가 조용히 전부 빗나간다(윈도우 cp949)."""
+    """등록만 보지 않고 실제로 돌려 본다 — 한국어 프롬프트가 깨지면 회수가 조용히 전부 빗나간다(윈도우 cp949).
+    exec 형식으로 걸었으면 등록된 명령줄 그대로 돌린다 — 다른 파이썬으로 돌려 보고 정상이라고 하지 않게."""
+    argv = _kit_exec_hooks(HOME / '.claude' / 'settings.json').get('UserPromptSubmit') or \
+        [str(VPY if VPY.exists() else sys.executable), str(KIT / 'hooks' / 'sb_recall.py')]
     env = {k: v for k, v in os.environ.items() if k not in ('PYTHONIOENCODING', 'PYTHONUTF8')}
     env['SB_RECALL_GATE_DIR'] = tempfile.mkdtemp(prefix='sb-doctor-')
     payload = json.dumps({'prompt': '지난주에 한 작업 어떻게 됐지', 'session_id': 'sb-doctor-%d' % os.getpid(),
                           'cwd': str(HOME)}, ensure_ascii=False).encode('utf-8')
     try:
         t0 = time.time()
-        r = subprocess.run([str(VPY if VPY.exists() else sys.executable), str(KIT / 'hooks' / 'sb_recall.py')],
-                           input=payload, capture_output=True, timeout=30, env=env)
+        r = subprocess.run(argv, input=payload, capture_output=True, timeout=30, env=env)
         ctx = json.loads(r.stdout.decode('utf-8') or '{}').get('hookSpecificOutput', {}).get('additionalContext', '')
     except Exception as e:  # noqa: BLE001
         return rec('❌', '회수 훅 실동작', '실행 실패: %s' % e)
@@ -306,6 +343,7 @@ def check_claude():
     check_recall_smoke()
     cache = HOME / '.claude/plugins/cache/thedotmack/claude-mem'
     rec('✅' if cache.exists() else '❌', 'Claude claude-mem 플러그인', str(cache) if cache.exists() else '미설치')
+    check_hook_python(p)
 
 
 def check_codex():

@@ -130,6 +130,46 @@ class _FakeLLM(BaseHTTPRequestHandler):
         pass
 
 
+class SpawnTest(unittest.TestCase):
+    """회수 훅은 판정기가 할 일이 있을 때만 띄운다. 교정 표현·끄기 스위치 판정과 원장 기록은 그대로다."""
+
+    setUp = CorrectionTests.setUp
+
+    def spawned(self, prompt=PROMPT):
+        import sb_recall
+        with mock.patch('subprocess.Popen') as popen:
+            sb_recall.spawn_correction_check('s', prompt, '/work')
+        return popen.call_count
+
+    def test_not_spawned_without_url_and_model(self):
+        self.assertEqual(self.spawned(), 0)
+        os.environ['SB_CORRECTION_MODEL'] = 'm'
+        self.assertEqual(self.spawned(), 0)
+        os.environ['SB_CORRECTION_LLM_URL'] = 'http://127.0.0.1:9/x'
+        self.assertEqual(self.spawned(), 1)
+        self.assertEqual(self.spawned('배포 상태를 알려줘'), 0)
+
+    def test_config_file_is_enough_and_a_broken_reader_leaves_it_to_the_child(self):
+        (self.home / 'index').mkdir()
+        (self.home / 'index' / 'correction_llm.json').write_text(json.dumps({'url': 'http://127.0.0.1:9/x', 'model': 'm'}), encoding='utf-8')
+        self.assertEqual(self.spawned(), 1)
+        with mock.patch.object(sb_correction, '_llm_conf', side_effect=RuntimeError):
+            self.assertEqual(self.spawned(), 1)
+
+    def test_prompt_is_marked_checked_either_way(self):
+        # 띄우지 않아도 '본 발화'로 적는다 — 나중에 LLM 을 설정해도 지난 발화를 다시 판정하지 않는 지금 동작 그대로
+        import sb_recall
+        notes = []
+        for url in ('', 'http://127.0.0.1:9/x'):
+            os.environ.update(SB_CORRECTION_LLM_URL=url, SB_CORRECTION_MODEL='m')
+            with tempfile.TemporaryDirectory() as d, mock.patch('subprocess.Popen'), mock.patch.object(sb_recall, 'STATE_DIR', d), \
+                    mock.patch.object(sb_recall, 'CORRECTION_QUEUE', os.path.join(d, 'q')):
+                sb_recall.correction_note('s', PROMPT, '/work')
+                notes.append({f.name: f.read_text(encoding='utf-8') for f in Path(d).glob('*.json')})
+        self.assertEqual(notes[0], notes[1])
+        self.assertIn('checked', ''.join(notes[0].values()))
+
+
 class CorrectionProcessTest(unittest.TestCase):
     def test_windows_codepage_stdin_keeps_korean(self):
         """sb_recall 이 UTF-8 로 넘기는 발화를 윈도우 기본 코드페이지(cp949)로 읽으면 깨지거나 디코딩 오류로 조용히 끝났다."""

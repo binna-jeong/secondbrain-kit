@@ -106,7 +106,7 @@ def ensure_running(port=None):
         return True
     if os.environ.get('SB_RECALLD_AUTOSTART', '1') == '0' or os.environ.get('SB_CLAUDE_MEM_DB') or os.environ.get('SB_KO_INDEX'):
         return False
-    python = sys.executable
+    python = sb_config.python_exe()
     if os.name == 'nt':   # 콘솔 창 없이
         pyw = Path(python).with_name('pythonw.exe')
         python = str(pyw) if pyw.exists() else python

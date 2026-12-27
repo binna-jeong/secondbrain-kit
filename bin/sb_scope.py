@@ -175,7 +175,7 @@ def project_key(name) -> str:
 
 def _git_remote(realpath: str) -> Optional[str]:
     try:
-        r = subprocess.run(['git', '-C', realpath, 'config', '--get', 'remote.origin.url'],
+        r = subprocess.run([sb_config.git_exe(), '-C', realpath, 'config', '--get', 'remote.origin.url'],
                            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=3)
     except (OSError, subprocess.SubprocessError):
         return None
