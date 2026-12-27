@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import socket
 import sqlite3
 import time
 import urllib.error
@@ -18,6 +19,7 @@ _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sb_config  # noqa: E402
 from sb_scope import require_scope, resolve_scope_id  # noqa: E402  (M2: 단일 scope 해석기)
 
+LANDING_WAIT = 5   # 마지막 시도까지 답이 없을 때 DB 에 들어오는지 더 지켜보는 시간(초)
 PROVENANCE_KINDS = ('manual', 'wrap-backfill', 'consolidation', 'automemory-sync', 'import')
 
 
@@ -100,6 +102,20 @@ def _worker_unreachable(exc: BaseException) -> bool:
     return getattr(reason, 'errno', None) in (111, 10061, 10060) or getattr(reason, 'winerror', None) in (10061, 10060)
 
 
+def _no_answer(exc: BaseException) -> bool:
+    """요청은 닿았을 수 있는데 답만 못 받았는가(시간 초과·중간에 끊김). 연결을 거절당한 것은 아니다."""
+    reason = getattr(exc, 'reason', exc)
+    return isinstance(reason, (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, HTTPException))
+
+
+def _landed(key: str, db_path: Optional[str]) -> Optional[int]:
+    """답을 못 받은 저장이 DB 에 들어가 있으면 그 관측 id."""
+    try:
+        return find_saved_id(key, db_path)
+    except sqlite3.Error:
+        return None
+
+
 _MASKER = []
 
 
@@ -180,6 +196,17 @@ def save_memory(text: str, title: str, project: str, prov: Dict[str, Any],
                     result.get('success') is not True or type(result.get('id')) is not int):
                 raise ValueError('invalid memory-save response (HTTP {})'.format(status))
         except (OSError, HTTPException, ValueError) as exc:
+            # 바쁜 워커는 10초를 넘겨 저장하기도 한다. 답만 못 받고 '실패'로 알리던 것(2026-09-27: 실패로 알린 2초 뒤에 저장됨)을 DB 로 확인한다
+            lost = _no_answer(exc)
+            saved = _landed(key, db_path) if lost else None
+            for _ in range(LANDING_WAIT if lost and attempt == retries > 0 else 0):   # retries=0 은 기다리지 않는다는 뜻이다
+                if saved:
+                    break
+                time.sleep(1)
+                saved = _landed(key, db_path)
+            if saved:
+                journal({**event, 'event': 'saved', 'id': saved, 'attempts': attempt + 1, 'confirmed': 'db'})
+                return saved
             if attempt == 0 and base_url is None and _worker_unreachable(exc):
                 # 워커가 꺼져 있으면(연결 거부) 띄우고 다시 시도한다 — 9/28~10/2 동기화 실패 재발 방지
                 try:
@@ -190,7 +217,8 @@ def save_memory(text: str, title: str, project: str, prov: Dict[str, Any],
             if attempt == retries:
                 journal({**event, 'event': 'failed', 'attempts': attempt + 1,
                          'error': str(exc)})
-                raise RuntimeError('memory save failed after {} attempts'.format(attempt + 1)) from exc
+                raise RuntimeError('memory save failed after {} attempts{}'.format(
+                    attempt + 1, ' (worker did not answer; it may still store this — running the same save again is safe)' if lost else '')) from exc
             time.sleep(0.5 * (2 ** attempt))
         else:
             journal({**event, 'event': 'saved', 'id': result['id'], 'attempts': attempt + 1})
