@@ -50,6 +50,7 @@ CM_DIR = Path(os.environ.get('SB_CLAUDE_MEM_DIR') or HOME / '.claude-mem').expan
 sys.path.insert(0, str(KIT / 'bin'))
 import sb_claude_mem  # noqa: E402  claude-mem 버전·chroma-mcp 워커 인자의 기준값(한 곳)
 import sb_config  # noqa: E402  회수 서버 포트·게이트 훅 주소
+import sb_store  # noqa: E402  윈도우에서 파일이 잠깐 잡혀 있을 때 다시 시도하는 교체
 
 CLAUDE_MEM_VERSION = os.environ.get('SBKIT_CLAUDE_MEM_VERSION', sb_claude_mem.RECOMMENDED)
 MARK_BEGIN = '<!-- secondbrain-kit:begin -->'
@@ -125,12 +126,18 @@ def write_json(path: Path, data: dict) -> None:
     except FileNotFoundError:
         mode = 0o600
     fd, tmp = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.sbkit-tmp', dir=str(path.parent))
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)  # 원자적 교체 — 중간에 끊겨도 반쪽 JSON 이 남지 않는다
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        # 원자적 교체 — 중간에 끊겨도 반쪽 JSON 이 남지 않는다. 윈도우에서는 ~/.claude 에 새 파일이 생기면 다른 프로그램이
+        # 0.1~0.2초 잡아 교체가 WinError 5 로 거부된다(2026-12-27, 12번 중 11번). 한 번에 포기하면 설치가 훅 단계에서 멈춘다.
+        sb_store._replace(tmp, str(path))
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def base_python() -> str:

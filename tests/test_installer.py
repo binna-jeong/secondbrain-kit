@@ -643,6 +643,36 @@ class SafetyTest(unittest.TestCase):
             self.assertEqual(json.loads(f.read_text(encoding='utf-8')), {'a': '한글'})
             self.assertEqual([x.name for x in Path(d).iterdir()], ['settings.json'])
 
+    def _write_while_locked(self, folder, refusals):
+        """윈도우에서 다른 프로그램이 파일을 잡아 교체가 refusals 번 거부되는 상황."""
+        f = Path(folder) / 'settings.json'
+        f.write_text('{"old": 1}', encoding='utf-8')
+        real, left = os.replace, [refusals]
+
+        def replace(src, dst):
+            if left[0]:
+                left[0] -= 1
+                raise PermissionError(13, 'access denied', str(dst))
+            real(src, dst)
+        with mock.patch.object(inst, 'DRY', False), mock.patch.object(inst, 'backup'), \
+                mock.patch.object(inst.sb_config, 'IS_WINDOWS', True), \
+                mock.patch.object(inst.sb_store.time, 'sleep'), mock.patch.object(os, 'replace', replace):
+            inst.write_json(f, {'new': 2})
+        return f
+
+    def test_write_json_retries_while_another_program_holds_the_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = self._write_while_locked(d, 5)
+            self.assertEqual(json.loads(f.read_text(encoding='utf-8')), {'new': 2})
+            self.assertEqual([x.name for x in Path(d).iterdir()], ['settings.json'])
+
+    def test_write_json_gives_up_without_touching_the_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(PermissionError):
+                self._write_while_locked(d, 10 ** 6)
+            self.assertEqual((Path(d) / 'settings.json').read_text(encoding='utf-8'), '{"old": 1}')
+            self.assertEqual([x.name for x in Path(d).iterdir()], ['settings.json'])   # 임시 파일도 남기지 않는다
+
     def test_dry_run_uninstall_runs_no_commands(self):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(inst, 'HOME', Path(d)), mock.patch.object(inst, 'DRY', True), \
