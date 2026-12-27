@@ -88,7 +88,9 @@ def _detached() -> Dict[str, Any]:
     kw: Dict[str, Any] = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, close_fds=True)
     if os.name == 'nt':
-        kw['creationflags'] = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED | NEW_GROUP | NO_WINDOW
+        # NEW_GROUP | NO_WINDOW. DETACHED_PROCESS(0x8)를 같이 주면 NO_WINDOW 가 무시되고, 콘솔이 없는 venv python.exe 가
+        # 진짜 파이썬을 띄울 때 새 콘솔 창이 뜬다. 숨은 콘솔은 따로 생기므로 부모가 끝나도 계속 돈다.
+        kw['creationflags'] = 0x00000200 | 0x08000000
     else:
         kw['start_new_session'] = True
     return kw
