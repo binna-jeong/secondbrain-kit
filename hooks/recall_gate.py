@@ -12,6 +12,10 @@
   PreToolUse(Edit|Write)      → 마커 없으면 세션 1회 넛지만(차단 아님) — 2026-09-27 등록 해제(호출마다 기동 비용)
   회상 여부는 이제 대화기록(transcript_path)에서 판정한다. PostToolUse 마커는 폴백으로만 남김.
 
+부르는 길은 둘이고 판정은 decide() 하나다(2026-12-25):
+  명령 훅   이 파일을 프로세스로 띄운다(main). 이벤트마다 프로세스 4개라 윈도우에서 1.7~4초, Stop 의 24%가 5초를 넘겼다
+  HTTP 훅   떠 있는 회수 서버(bin/sb_recalld.py)의 POST /hook/gate 가 respond() 를 부른다. 어느 쪽을 걸지는 설치기가 정한다
+
 한계: 세션 단위로만 본다. 세션 초반의 무관한 회상 1회로 이후가 조용해진다.
       대상 단위 판정은 CLAUDE.md 회상 게이트(규범)가 맡는다.
 
@@ -26,13 +30,6 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "bin"))
 import sb_config  # noqa: E402
-
-# Windows 기본 코드페이지(cp949)로 읽으면 한국어 프롬프트가 깨져 회수가 전부 빗나간다 — 훅 입출력은 UTF-8 고정.
-for _s in (sys.stdin, sys.stdout):
-    try:
-        _s.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
 SB = "sb search"
 
@@ -221,21 +218,25 @@ def transcript_recall(path, since_last_prompt=True, max_bytes=4_000_000):
     return False
 
 
-def main() -> None:
-    raw = sys.stdin.read()
+def respond(raw: str, env):
+    """훅 입력(JSON 글자) → 판정(dict) 또는 None(할 말 없음). 명령 훅과 회수 서버가 같이 쓴다."""
     if not raw.strip():
-        return
+        return None
     job = json.loads(raw)
-    if not isinstance(job, dict):
-        return
+    return decide(job, env) if isinstance(job, dict) else None
 
+
+def decide(job: dict, env):
+    """판정 본체. 표식 파일과 판정 기록만 바꾸고, 내보낼 JSON(dict) 또는 None 을 돌려준다.
+    env 는 부른 쪽이 준다: 명령 훅은 os.environ, 서버는 요청 헤더에서 만든 것만. 서버의 os.environ 은 서버를 띄운
+    세션의 것이라(SB_STOP_GATE·CLAUDE_SESSION_ID·SB_RECALL_GATE_DIR), 여기서 직접 읽으면 다른 세션에 잘못 적용된다."""
     sid = str(job.get("session_id") or job.get("sessionId")
-              or os.environ.get("CLAUDE_SESSION_ID") or "")
+              or env.get("CLAUDE_SESSION_ID") or "")
     if not sid:
-        return  # 세션 식별 불가 — 공유 마커로 영구 침묵하느니 조용히 통과
+        return None  # 세션 식별 불가 — 공유 마커로 영구 침묵하느니 조용히 통과
 
     key = hashlib.sha256(sid.encode()).hexdigest()
-    gate = pathlib.Path(os.environ.get(
+    gate = pathlib.Path(env.get(
         "SB_RECALL_GATE_DIR", sb_config.sb_path("logs", "recall-gate")))
     tool = str(job.get("tool_name") or "")
     tool_input = job.get("tool_input") or {}
@@ -271,9 +272,9 @@ def main() -> None:
         except OSError:
             return False
 
-    def emit(payload: dict) -> None:
+    def emit(payload: dict) -> dict:
         payload["hookEventName"] = "PreToolUse"
-        sys.stdout.write(json.dumps({"hookSpecificOutput": payload}))  # ASCII 이스케이프(윈도우 인코딩)
+        return {"hookSpecificOutput": payload}
 
     def touch(suffix: str) -> None:
         try:
@@ -296,14 +297,12 @@ def main() -> None:
 
     # ── 서브에이전트 시작: 기록층 사용법 주입 ───────────────────────
     if event == "SubagentStart":
-        sys.stdout.write(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "SubagentStart", "additionalContext": SUBAGENT_MSG}}, ensure_ascii=False))
-        return
+        return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": SUBAGENT_MSG}}
 
     # ── Stop: 과거 맥락 질문인데 이번 프롬프트 이후 회상이 없으면 1회 되돌림 ──
     if event == "Stop":
-        if job.get("stop_hook_active") or os.environ.get("SB_STOP_GATE", "1") == "0":
-            return
+        if job.get("stop_hook_active") or env.get("SB_STOP_GATE", "1") == "0":
+            return None
         # Stop 훅은 표식(.needs)이 하나라도 있으면 파이썬을 띄운다(설치기 stop_gate_cmd). 끝난 세션에 남은 표식이
         # 모든 세션의 Stop 마다 파이썬을 띄우지 않게, 오래된 다른 세션 표식은 여기서 치운다.
         import time
@@ -319,11 +318,11 @@ def main() -> None:
             pass
         needs = mtime(".needs")
         if not needs:
-            return
+            return None
         seen = transcript_recall(job.get("transcript_path"), since_last_prompt=True)
         if seen == "notification":
             gate_log({"event": "stop", "decision": "skip_notification", "sid": key[:12]})
-            return
+            return None
         if seen is None:   # 대화기록을 못 읽으면 예전 마커 방식
             seen = mtime(".recalled_at") >= needs
         try:
@@ -331,33 +330,44 @@ def main() -> None:
         except OSError:
             pass
         gate_log({"event": "stop", "decision": "pass" if seen else "block", "sid": key[:12]})
-        if not seen:
-            sys.stdout.write(json.dumps({"decision": "block", "reason": STOP_MSG}, ensure_ascii=False))
-        return
+        return None if seen else {"decision": "block", "reason": STOP_MSG}
 
     # ── 회상 마커 기록 ───────────────────────────────────────────────
     if _is_recall_tool_name(tool):
         recalled()
-        return
+        return None
     if tool in SHELL_TOOLS:
         if is_recall_command(str(tool_input.get("command") or ""), powershell=tool == "PowerShell"):
             recalled()
-        return
+        return None
 
     if has(".recalled"):
-        return
+        return None
     if tool == "AskUserQuestion" and transcript_recall(job.get("transcript_path"), since_last_prompt=False):
-        return
+        return None
 
     # ── 되묻기 차단 (세션 1회) ───────────────────────────────────────
     if tool == "AskUserQuestion":
-        if claim(".asked"):
-            emit({"permissionDecision": "deny", "permissionDecisionReason": ASK_MSG})
-        return
+        return emit({"permissionDecision": "deny", "permissionDecisionReason": ASK_MSG}) if claim(".asked") else None
 
     # ── 파일 수정 넛지 (차단 아님, 세션 1회) ─────────────────────────
     if tool in EDIT_TOOLS and claim(".nudged"):
-        emit({"additionalContext": EDIT_MSG})
+        return emit({"additionalContext": EDIT_MSG})
+    return None
+
+
+def main() -> None:
+    # Windows 기본 코드페이지(cp949)로 읽으면 한국어 프롬프트가 깨져 회수가 전부 빗나간다 — 훅 입출력은 UTF-8 고정.
+    # 모듈을 읽을 때가 아니라 여기서 한다: 회수 서버가 이 모듈을 불러 쓰므로 서버의 입출력은 건드리지 않는다.
+    for s in (sys.stdin, sys.stdout):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+    out = respond(sys.stdin.read(), os.environ)
+    if out is not None:   # PreToolUse 만 ASCII 이스케이프로 쓴다(예전 출력 바이트 그대로)
+        ask = (out.get("hookSpecificOutput") or {}).get("hookEventName") == "PreToolUse"
+        sys.stdout.write(json.dumps(out, ensure_ascii=ask))
 
 
 if __name__ == "__main__":
