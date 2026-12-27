@@ -135,6 +135,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 | claude-mem 캡처 중단 표식(`~/.claude-mem/CAPTURE_BROKEN`) 뒤로 새 관측 없음 | 워커를 못 띄워 기록이 멈췄다. 표식 뒤에 관측이 있으면 회복된 것이라 경고하지 않는다 |
 
 - 세션 시작 브리핑에 `⚠ 기록층 점검: …` 한 줄이 붙고(위 마지막 세 점검이 걸리면 `🚨 기록이 쌓이지 않음: …`으로 바뀌고 다른 경고는 괄호 안 뒤로 간다), 고칠 수 있으면 백그라운드로 `sb health --fix`가 돈다. 야간 배치 마지막 단계도 결과를 `~/.secondbrain/logs/health.json`에 남긴다.
+- 세션 시작을 붙잡지 않도록 훅은 금방 끝나는 점검(기록 멈춤 3종·야간 배치·색인 지연·훅 대기열·claude-mem 판)만 직접 한다. 프록시·메모리 동기화·벡터·결정·회수 서버 점검은 `health.json`의 직전 결과를 `(직전 점검 MM-DD HH:MM)`과 함께 보여 주고, 백그라운드로 새로 점검한다(10분에 한 번, 동시에 뜬 세션 중 하나만). 이 항목들의 새 문제는 점검이 끝난 뒤 시작하는 세션부터 보인다.
 - 벡터 미반영이 문턱 이상이고 서비스(워커·임베딩 서버)가 살아 있으면 `--fix`가 하루 1회 워커를 재시작해 백필한다(워커는 시작할 때만 백필한다). 재시작 전후 워커 pid가 바뀌어야 `vector-backfill:ok`, 그대로면 `noop`이다. 상태는 `$SB_HOME/logs/worker-restart.json`(날짜·결과).
 - `sb health`는 최근 7일 회수 활용(주입 수·빈 결과·확인 게이트 판정)도 보여 준다. 원자료는 `logs/recall.jsonl`, `logs/recall-gate.jsonl`.
 - `logs/recall.jsonl`에는 단계별 계측도 남는다(본문·제목·프롬프트 원문 없음). `trace`는 후보마다 `{id, st, sp, age, p, r, lx}` — `st`는 떨어진 단계(`gate_closed`·`own_session`·`fresh`·`enrich_failed`·`superseded`·`brief_title`·`cross_project`·`seen`·`max_items`·`injected`), `sp` 같은 프로젝트 여부, `age` 기록 나이(일), `p` 그 기록 자체의 문턱 통과, `r` 서버 순서, `lx` 키워드 순위. `skip`은 회수를 건너뛴 사유(`short`·`command`·`short_cmd`·`skip_prefix`·`automation`·`codex_automation`·`resubmit`·`lock_busy`·`worker_fallback`·`backend_failed`), `recalld`는 상주 서버가 답하지 못한 이유(`timeout`·`down`·`error`·`db`), `backend`는 후보를 준 백엔드다. `gate`에는 서버가 준 `judge_id`(판정 문서)·`vectors`(`on`·`off`·`none`)·`rerank`가 함께 들어간다. 건너뜀만 적힌 줄(`ids` 없음)은 `sb health`·`sb setup` 5단계가 주입 시도로 세지 않는다. 세션 시작 기록 `logs/injection.jsonl`에는 `l2_keys`(실은 채택 사실 키)·`l2_total`·`l1_ids`·`l1_total`·`l3_titles`·`l3_total`·`corrections`가 남는다. 끄기 `SB_RECALL_TRACE=0`.
@@ -152,6 +153,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
   - 시간 예산: 후보 한 쌍에 걸리는 시간을 재어 `SB_RECALLD_RERANK_BUDGET`(1.5초) 안에 드는 상위 후보만 재순위한다. 2개도 못 들면 재순위 없이 답하고, 10분마다 뒤에서 다시 잰다(전원 연결로 빨라지면 다시 쓴다). 앞 재순위가 아직 돌고 있거나 예산의 2배를 넘기면 기다리지 않는다. 그래서 재순위가 느려도 회수가 빈손이 되지 않는다. 장치·한 쌍 시간은 `/health`의 `reranker_backend`·`reranker_pair_ms`.
 - 기동·종료: 세션 시작 훅·`sb recall`·`sb health --fix`가 꺼져 있으면 띄운다. 6시간 질의가 없으면 스스로 꺼진다. doctor의 `회수 상주 서버 ⚠ 꺼짐`은 새 세션을 열면 사라진다.
 - 대기 시간: 프롬프트별 회수는 서버 응답을 5초(`SB_RECALLD_TIMEOUT`, 2026-11-22 3초→5초: 부하가 몰릴 때 3초로는 회수의 17.5%가 빈손) 기다린다. 2026-10-20 재순위를 켠 뒤 질의당 0.4~0.9초가 실측돼, 예전 1.5초로는 느린 PC에서 결과가 버려졌다. 서버가 아직 안 떴거나 답하지 않으면 그 프롬프트만 claude-mem 워커 검색으로 대신한다. 둘 다 실패하면 '관련 기록 없음'과 구분되는 `[세컨브레인 회수 실패]` 안내를 넣는다.
+- 재순위기 적재: 기본 모델의 OpenVINO 변환본이 이미 있고 그래픽 장치가 보이면 torch·sentence-transformers 를 읽지 않고 바로 싣는다(2026-12-26 측정, 서버를 띄운 뒤 재순위가 켜지기까지 33.3→11.9초, 확보 메모리 2,980→2,039MB, 각 5회 중앙값). 첫 변환, 맥, 그래픽이 없는 PC, 다른 모델은 예전처럼 싣고, 이 길이 실패해도 예전 길로 내려가며 이유를 서버 로그에 한 줄 남긴다. OpenVINO 는 후보를 10쌍씩 나눠 계산한다(30쌍을 한꺼번에 넣을 때보다 메모리 190MB 적음, 시간·점수는 같음).
 
 ### 오류 시점 회수
 
@@ -230,6 +232,7 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | **기록층 감시** | | |
 | `SB_HEALTH` | `1` | `0`이면 세션 시작 때 기록층 점검을 하지 않는다 |
 | `SB_HEALTH_AUTOFIX` | `1` | `0`이면 점검만 하고 자동 복구는 띄우지 않는다 |
+| `SB_HEALTH_REFRESH_MIN` | `10` | 세션 시작 때 띄우는 백그라운드 점검의 최소 간격(분) |
 | `SB_WORKER_AUTOSTART`, `SB_OLLAMA_AUTOSTART`, `SB_PROXY_AUTOSTART` | `1` | `0`이면 복구 때 그 서비스(claude-mem 워커·Ollama·관찰기 프록시)를 띄우지 않는다 |
 | `SB_HEALTH_PENDING_WARN` | `200` | Chroma 대기분 경고 문턱(건) |
 | `SB_HEALTH_CHROMA_LOG_WARN` | `20` | 최근 6시간 Chroma 장애 로그 경고 문턱(줄) |
@@ -252,7 +255,8 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_VAULT_LLM_URL`, `SB_VAULT_MODEL`, `SB_VAULT_LLM_KEY` | 없음 | 볼트 분석의 이름 다듬기 LLM(OpenAI 호환). 없으면 교정 감지 설정을 쓴다 |
 | `SB_VAULT_NUDGE` | `1` | `0`이면 세션 시작의 볼트 재분석 알림을 끈다 |
 | `SB_OLLAMA_URL` | `http://127.0.0.1:11434` | 기록층 감시가 확인하는 Ollama 주소 |
-| `SB_RELABEL_KEEP` | `5` | 재분류할 때 만드는 DB 백업의 보존 개수 |
+| `SB_RELABEL_BACKUP_HOURS` | `24` | 재분류 전 DB 백업을 새로 뜨는 간격(시간). 이 안에 뜬 재분류 백업이 있으면 그것을 쓴다. `0`이면 매번 새로 뜬다. 되돌리기(`sb relabel --undo`)는 백업이 아니라 `$SB_HOME/logs/relabel/`의 기록 파일을 쓰므로 이 값과 무관하다 |
+| `SB_RELABEL_KEEP` | `5` | 재분류할 때 만드는 DB 백업의 보존 개수. 위 간격이 기본값이면 재분류가 있던 최근 5일치가 남는다 |
 | `SB_SAVE_ALLOW_EXCLUDED` | 없음 | `1`이면 수집 제외 프로젝트에도 `sb save`를 허용한다(기본은 차단) |
 | `SB_CODEX_CAPTURE_EXEC` | 없음 | `1`이면 `codex exec` 자동화 세션도 캡처한다 |
 | `SB_CODEX_SKIP` | 없음 | `1`이면 그 Codex 세션을 캡처하지 않는다 |

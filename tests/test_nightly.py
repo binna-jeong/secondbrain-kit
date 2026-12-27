@@ -171,7 +171,7 @@ class NightlyTests(unittest.TestCase):
 
     def test_default_stage_commands(self) -> None:
         stages = {stage.name: stage for stage in nightly.build_stages(with_consolidate=True)}
-        self.assertEqual(stages['ko-index'].argv, [PY, str(BIN / 'sb_fts_ko.py'), 'build'])
+        self.assertEqual(stages['ko-index'].argv, [PY, str(BIN / 'sb_fts_ko.py'), 'build', '--verify'])
         self.assertEqual(stages['automemory'].argv, [PY, str(BIN / 'sync_automemory.py'), '--json'])
         self.assertEqual(stages['rules'].argv, [PY, str(BIN / 'sb_rules.py'), '--json'])
         self.assertEqual(stages['rules'].timeout, 300)
