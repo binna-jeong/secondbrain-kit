@@ -87,6 +87,46 @@ def worker_base_url() -> str:
     return 'http://%s:%d' % (host, port)
 
 
+# ── 이 PC 의 서버로 가는 요청 ─────────────────────────────────────────
+_LOCAL_OPENER = []   # local 이 urllib 에 끼운 것(한 번만 만든다)
+
+
+def _is_loopback(host) -> bool:
+    """이 PC 를 가리키는 이름인가(127.0.0.0/8 포함). 127.example.com 같은 바깥 이름은 아니다."""
+    return host in ('localhost', '::1') or bool(host) and host.startswith('127.') and host.replace('.', '').isdigit()
+
+
+def local(target):
+    """target(주소나 Request)을 그대로 돌려주되, 이 PC 의 서버로 가는 요청은 프록시를 거치지 않게 한다 — urlopen(local(x), …).
+    urllib 은 HTTP_PROXY(윈도우·맥은 시스템 프록시 설정도)가 있으면 127.0.0.1 요청까지 프록시로 보낸다. 그러면 프롬프트와 저장할 글이 PC 밖으로 나가고
+    기억 서버에는 닿지도 않는다(2026-12-27). 다른 주소는 그대로 프록시를 쓴다. NO_PROXY 를 채우지 않는 까닭: 그것만 있어도 urllib 이 시스템 프록시 설정을 안 읽는다."""
+    import urllib.parse
+    import urllib.request
+    url = target if isinstance(target, str) else target.full_url
+    if _is_loopback(urllib.parse.urlsplit(url).hostname) and (not _LOCAL_OPENER or urllib.request._opener is not _LOCAL_OPENER[0]):
+        class Proxy(urllib.request.ProxyHandler):
+            def proxy_open(self, req, proxy, type):
+                if not _is_loopback(urllib.parse.urlsplit('//' + req.host).hostname):
+                    return super().proxy_open(req, proxy, type)
+        _LOCAL_OPENER[:] = [urllib.request.build_opener(Proxy)]
+        urllib.request.install_opener(_LOCAL_OPENER[0])
+    return target
+
+
+def local_env() -> None:
+    """chromadb 를 열기 전에 부른다. 컬렉션의 임베딩 클라이언트(httpx → Ollama)는 urllib 을 거치지 않고 프록시 설정을 스스로 읽어, 질의가 프록시로 나간다.
+    NO_PROXY 만 채우면 시스템 프록시 설정이 통째로 무시되므로, 프록시가 있을 때만 그 주소도 함께 적는다."""
+    import urllib.request
+    proxies = urllib.request.getproxies()
+    skip = [h.strip() for h in proxies.get('no', '').split(',') if h.strip()]
+    if '*' in skip or not any(proxies.get(k) for k in ('http', 'https', 'all')):
+        return
+    for kind in ('http', 'https', 'all'):
+        if proxies.get(kind):
+            os.environ.setdefault(kind + '_proxy', proxies[kind])
+    os.environ['no_proxy'] = os.environ['NO_PROXY'] = ','.join(skip + [h for h in ('127.0.0.1', 'localhost', '::1') if h not in skip])
+
+
 def claude_bin() -> str:
     env = os.environ.get('SB_CLAUDE_BIN')
     if env:

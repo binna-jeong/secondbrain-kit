@@ -72,7 +72,7 @@ def base_url(port=None):
 
 def is_up(port=None, timeout=0.5):
     try:
-        with urllib.request.urlopen(base_url(port) + '/health', timeout=timeout) as r:
+        with urllib.request.urlopen(sb_config.local(base_url(port) + '/health'), timeout=timeout) as r:
             return json.loads(r.read().decode()).get('ok') is True
     except Exception:  # noqa: BLE001
         return False
@@ -338,6 +338,7 @@ class Vectors:
             raise
 
     def _load(self, stack, path, slot, created):
+        sb_config.local_env()
         import chromadb
         from chromadb.config import Settings
         client = chromadb.PersistentClient(path=path, settings=Settings(anonymized_telemetry=False))
@@ -1054,7 +1055,7 @@ def query(text, project, limit, as_json, port=None):
         while time.time() < deadline and not is_up(port):
             time.sleep(0.5)
     url = base_url(port) + '/recall?' + urllib.parse.urlencode({'q': text, 'project': project, 'limit': str(limit)})
-    with urllib.request.urlopen(url, timeout=10) as r:
+    with urllib.request.urlopen(sb_config.local(url), timeout=10) as r:
         d = json.loads(r.read().decode('utf-8'))
     if as_json:
         print(json.dumps(d, ensure_ascii=False))
@@ -1126,7 +1127,7 @@ def main():
         return query(a.text, project, a.limit, a.json, a.port)
     if a.cmd == 'stop':
         try:
-            urllib.request.urlopen(base_url(a.port) + '/shutdown', timeout=3).read()
+            urllib.request.urlopen(sb_config.local(base_url(a.port) + '/shutdown'), timeout=3).read()
             print('stopped')
         except Exception:  # noqa: BLE001
             print('not running')

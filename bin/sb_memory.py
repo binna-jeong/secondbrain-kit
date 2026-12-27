@@ -83,7 +83,7 @@ def _http_post(url: str, payload: Dict[str, Any], timeout: int) -> Tuple[int, st
         url, data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8'),
         headers={'Content-Type': 'application/json'}, method='POST')
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with urllib.request.urlopen(sb_config.local(request), timeout=timeout) as response:
             return response.status, response.read().decode('utf-8')
     except urllib.error.HTTPError as exc:
         with exc:

@@ -122,6 +122,7 @@ def _collection():
     import contextlib
     import importlib
     os.environ.setdefault('CHROMA_OPENAI_API_KEY', 'ollama')
+    sb_config.local_env()
     import chromadb
     from chromadb.config import Settings
     import sb_search

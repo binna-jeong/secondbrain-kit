@@ -418,7 +418,7 @@ def _embed_model() -> str:
 def ollama_ready(timeout: float = 3.0) -> bool:
     model = _embed_model()
     try:
-        with urllib.request.urlopen(_ollama_url() + '/api/tags', timeout=timeout) as resp:
+        with urllib.request.urlopen(sb_config.local(_ollama_url() + '/api/tags'), timeout=timeout) as resp:
             names = [m.get('name', '') for m in json.loads(resp.read()).get('models', [])]
     except (urllib.error.URLError, OSError, ValueError):
         return False
@@ -431,7 +431,7 @@ def ollama_embed(texts: List[str], batch: int = 16, timeout: float = 120.0) -> L
         body = json.dumps({'model': _embed_model(), 'input': texts[i:i + batch]}).encode('utf-8')
         req = urllib.request.Request(_ollama_url() + '/api/embed', data=body,
                                      headers={'Content-Type': 'application/json'})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(sb_config.local(req), timeout=timeout) as resp:
             vectors = json.loads(resp.read())['embeddings']
         if len(vectors) != len(texts[i:i + batch]):
             raise ValueError('embedding count mismatch')

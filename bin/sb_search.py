@@ -311,6 +311,7 @@ def vector_search(query: str, scope: Scope, limit: int, chroma_path: str = None)
         try:
             # kit 설치의 컬렉션은 OpenAI 호환 EF(→ Ollama /v1)로 저장된다. 키 값은 Ollama 가 무시한다.
             os.environ.setdefault('CHROMA_OPENAI_API_KEY', 'ollama')
+            sb_config.local_env()
             import chromadb
             from chromadb.config import Settings
             import importlib

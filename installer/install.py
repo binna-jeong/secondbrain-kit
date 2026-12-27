@@ -196,10 +196,11 @@ def ensure_ollama_running(exe: str) -> None:
     """11434 가 응답할 때까지 최대 60초 기다리고, 안 뜨면 ollama serve 를 백그라운드로 띄운다."""
     import time
     import urllib.request
+    import sb_config
 
     def up() -> bool:
         try:
-            urllib.request.urlopen('http://127.0.0.1:11434/api/tags', timeout=2).close()
+            urllib.request.urlopen(sb_config.local('http://127.0.0.1:11434/api/tags'), timeout=2).close()
             return True
         except Exception:
             return False
@@ -413,10 +414,11 @@ EMBED_NUM_BATCH = 8192
 def ollama_num_batch(model: str):
     """모델 파라미터의 num_batch(없으면 0). 모델이 없거나 서버가 응답하지 않으면 None."""
     import urllib.request
+    import sb_config
     try:
         req = urllib.request.Request('http://127.0.0.1:11434/api/show', data=json.dumps({'model': model}).encode(),
                                      headers={'Content-Type': 'application/json'})
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(sb_config.local(req), timeout=10) as r:
             params = json.loads(r.read().decode('utf-8')).get('parameters') or ''
     except Exception:
         return None
@@ -558,7 +560,7 @@ def worker_alive() -> bool:
     import urllib.request
     import sb_config
     try:
-        with urllib.request.urlopen(sb_config.worker_base_url() + '/api/health', timeout=2):
+        with urllib.request.urlopen(sb_config.local(sb_config.worker_base_url() + '/api/health'), timeout=2):
             return True
     except Exception:
         return False

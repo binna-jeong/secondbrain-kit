@@ -34,7 +34,7 @@ def rec(level: str, name: str, detail: str = '') -> None:
 
 
 def _get(url: str, timeout: float = 3):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
+    with urllib.request.urlopen(sb_config.local(url), timeout=timeout) as r:
         return r.read().decode('utf-8', 'replace')
 
 
@@ -89,7 +89,7 @@ def embed_num_batch(model='bge-m3-ko'):
     try:
         req = urllib.request.Request('http://127.0.0.1:11434/api/show', data=json.dumps({'model': model}).encode(),
                                      headers={'Content-Type': 'application/json'})
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with urllib.request.urlopen(sb_config.local(req), timeout=5) as r:
             return parse_num_batch(json.loads(r.read().decode('utf-8')).get('parameters') or '')
     except Exception:
         return None
