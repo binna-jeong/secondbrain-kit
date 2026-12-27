@@ -3,12 +3,14 @@
 import contextlib
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 import urllib.error
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -656,6 +658,178 @@ class RecallVectorsTests(unittest.TestCase):
         self.assertFalse(r['ok'])
         self.assertIn('옛 벡터 저장소', r['msg'])
         self.assertTrue(self.check({'vectors': True, 'vectors_error': None, 'vectors_source': 'claude-mem'}, native=True)['ok'])
+
+
+class SessionStartHealthTests(unittest.TestCase):
+    """세션 시작 훅의 점검: 금방 끝나는 것만 직접 하고 나머지는 직전 결과를 알린 뒤, 백그라운드 점검을 한 번만 띄운다."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('sc_health_line', str(BIN.parent / 'hooks' / 'session_context.py'))
+        cls.sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.sc)
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix='sb-health-start-')
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        (self.home / 'logs').mkdir()
+        env = patch.dict(os.environ, {'SB_HOME': tmp.name, 'SB_CLAUDE_MEM_DIR': tmp.name,
+                                      'SB_KO_INDEX': str(self.home / 'ko.sqlite')})
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ('CLAUDE_MEM_INTERNAL', 'SB_RECALL', 'CLAUDE_CODE_ENTRYPOINT', 'SB_HEALTH', 'SB_HEALTH_AUTOFIX'):
+            os.environ.pop(key, None)
+        with contextlib.closing(sqlite3.connect(str(self.home / 'claude-mem.db'))) as db, db:
+            db.execute('CREATE TABLE observations (id INTEGER PRIMARY KEY, title TEXT, created_at TEXT, created_at_epoch INTEGER)')
+            db.execute('CREATE TABLE user_prompts (id INTEGER PRIMARY KEY, created_at_epoch INTEGER)')
+        with contextlib.closing(sqlite3.connect(str(self.home / 'ko.sqlite'))) as db, db:
+            db.execute('CREATE TABLE ko_meta (key TEXT, value TEXT)')
+            db.execute("INSERT INTO ko_meta VALUES ('max_id', '0')")
+        (self.home / 'logs' / 'nightly_status.json').write_text(json.dumps({'date': date.today().isoformat(), 'status': 'ok'}))
+        (self.home / 'logs' / 'nightly.log').write_text('')
+        import sb_claude_mem
+        popen = patch.object(sb_health.subprocess, 'Popen')
+        for p in (popen, patch.object(sb_claude_mem, 'installed_version', return_value=None),   # 이 PC 에 깔린 판과 무관하게
+                  patch.object(self.sc, 'exposure_skip_reason', side_effect=lambda raw: raw.get('skip', ''))):
+            mock = p.start()
+            self.addCleanup(p.stop)
+            if p is popen:
+                self.popen, self.popen_patch = mock, popen
+
+    def last(self, minutes_ago=60, **checks) -> None:
+        at = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+        (self.home / 'logs' / 'health.json').write_text(
+            json.dumps(dict({'checked_at': at.isoformat(timespec='seconds')}, **checks)), encoding='utf-8')
+
+    def commands(self) -> list:
+        return [c.args[0][2:] for c in self.popen.call_args_list]
+
+    def test_slow_checks_are_not_run_in_the_hook(self) -> None:
+        slow = ('worker_up', 'proxy_up', 'ollama_up', 'check_automemory', 'check_native_vector', 'check_vector', 'check_decisions',
+                'check_recall', 'check_reranker', 'check_recall_vectors', 'check_chroma_pending', 'check_chroma_log',
+                'check_chroma_owner', 'recall_usage')
+        with contextlib.ExitStack() as stack:
+            for name in slow:
+                stack.enter_context(patch.object(sb_health, name, side_effect=AssertionError(name + ' must not run in the hook')))
+            self.assertEqual(self.sc.health_line({}), '')
+
+    def test_last_failure_is_shown_with_its_time_and_repair_starts(self) -> None:
+        self.last(**{'observer-proxy': {'ok': False, 'msg': '프록시 꺼짐', 'fix': 'proxy'}})
+        line = self.sc.health_line({})
+        self.assertRegex(line, r'프록시 꺼짐 \(직전 점검 \d\d-\d\d \d\d:\d\d\)')
+        self.assertTrue(line.endswith('(자동 복구 시작)'))
+        self.assertEqual(self.commands(), [['--fix', '--quiet', '--startup']])
+
+    def test_stale_worker_db_and_version_results_are_not_carried(self) -> None:
+        bad = {'ok': False, 'msg': '낡은 결과', 'fix': None}
+        self.last(worker=dict(bad, fix='worker'), db=bad, nightly=bad, capture=bad, **{'claude-mem-version': bad})
+        self.assertEqual(self.sc.health_line({}), '')
+
+    def test_live_capture_stop_still_leads_the_line(self) -> None:
+        self.last(automemory={'ok': False, 'msg': '메모리 대기 1건', 'fix': 'automemory'})
+        (self.home / 'observer-health.json').write_text(json.dumps({'consecutiveFailures': 9}), encoding='utf-8')
+        line = self.sc.health_line({})
+        self.assertTrue(line.startswith('🚨 기록이 쌓이지 않음: 관찰기 연속 실패 9회'), line)
+        self.assertIn('메모리 대기 1건', line)
+
+    def test_loss_counted_by_the_background_check_is_still_told(self) -> None:
+        spool = self.home / 'state' / 'hook-spool' / 'expired'
+        spool.mkdir(parents=True)
+        for i in range(2):
+            (spool / ('%d.json' % i)).write_text('{}')
+        self.last(spool={'ok': False, 'msg': '세션 기록 만료(유실) 2건', 'expired': 2, 'new_expired': 2, 'fix': None})
+        self.assertIn('유실) 2건 (직전 점검', self.sc.health_line({}))
+        self.last(spool={'ok': True, 'msg': '', 'expired': 2, 'new_expired': 0, 'fix': None})
+        self.assertEqual(self.sc.health_line({}), '')
+
+    def test_healthy_or_missing_result_still_refreshes_in_background(self) -> None:
+        self.assertEqual(self.sc.health_line({}), '')   # health.json 없음
+        self.assertEqual(len(self.commands()), 1)
+        self.assertEqual(self.sc.health_line({}), '')   # 방금 띄웠으니 또 띄우지 않는다
+        self.assertEqual(len(self.commands()), 1)
+
+    def test_recent_check_is_not_repeated(self) -> None:
+        self.last(minutes_ago=2, automemory={'ok': False, 'msg': '메모리 대기 1건', 'fix': 'automemory'})
+        line = self.sc.health_line({})
+        self.assertIn('메모리 대기 1건', line)
+        self.assertNotIn('자동 복구 시작', line)   # 띄우지 않았으면 띄웠다고 말하지 않는다
+        self.assertEqual(self.commands(), [])
+
+    def test_unattended_session_refreshes_only_when_there_is_something_to_fix(self) -> None:
+        self.sc.health_line({'skip': 'noninteractive'})
+        self.assertEqual(self.commands(), [])
+        self.last(automemory={'ok': False, 'msg': '메모리 대기 1건', 'fix': 'automemory'})
+        self.assertIn('자동 복구 시작', self.sc.health_line({'skip': 'noninteractive'}))
+        self.assertEqual(len(self.commands()), 1)
+
+    def test_autofix_off_checks_without_repair_and_uninstalled_home_spawns_nothing(self) -> None:
+        self.last(automemory={'ok': False, 'msg': '메모리 대기 1건', 'fix': 'automemory'})
+        with patch.dict(os.environ, {'SB_HEALTH_AUTOFIX': '0'}):
+            self.assertNotIn('자동 복구 시작', self.sc.health_line({}))
+        self.assertEqual(self.commands(), [['--quiet', '--startup']])
+        (self.home / 'logs' / 'health-refresh.stamp').unlink()
+        (self.home / 'logs' / 'nightly.log').unlink()
+        self.sc.health_line({})
+        self.assertEqual(len(self.commands()), 1)
+
+    def test_sessions_starting_together_claim_one_refresh(self) -> None:
+        self.popen_patch.stop()   # 진짜 프로세스 여섯 개로 본다(SB_HOME 은 계속 임시 폴더)
+        self.assertEqual(os.environ['SB_HOME'], str(self.home))
+        go = self.home / 'go'
+        code = ('import os,sys,time\nsys.path.insert(0, sys.argv[1])\nimport sb_health\n'
+                'open(sys.argv[2] + "." + str(os.getpid()), "w").close()\n'
+                'while not os.path.exists(sys.argv[2]): time.sleep(0.005)\nprint(sb_health.claim_refresh({}))')
+        ps = [subprocess.Popen([sys.executable, '-c', code, str(BIN), str(go)], stdout=subprocess.PIPE, text=True) for _ in range(6)]
+        deadline = time.time() + 60
+        while len(list(self.home.glob('go.*'))) < 6 and time.time() < deadline:
+            time.sleep(0.05)
+        go.write_text('')
+        out = [p.communicate(timeout=60)[0].strip() for p in ps]
+        self.assertEqual(sorted(out), ['False'] * 5 + ['True'])
+        self.assertTrue((self.home / 'logs' / 'health-refresh.stamp').is_file())
+
+
+class ProxyAndWriteTests(unittest.TestCase):
+    def test_localhost_proxy_is_tried_on_ipv4_first(self) -> None:
+        tried = []
+
+        def connect(addr, timeout):
+            tried.append(addr[0])
+            if addr[0] != '::1':
+                raise OSError('refused')
+            return contextlib.nullcontext()
+
+        with patch('socket.create_connection', side_effect=connect):
+            self.assertTrue(sb_health.proxy_up('http://localhost:3456/x'))   # ::1 에만 열린 프록시도 찾는다
+            self.assertEqual(tried, ['127.0.0.1', '::1'])
+            tried.clear()
+            self.assertFalse(sb_health.proxy_up('http://10.0.0.1:1'))
+            self.assertEqual(tried, ['10.0.0.1'])
+
+    def test_busy_worker_gets_a_second_longer_look(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            with patch.dict(os.environ, {'SB_HOME': home, 'SB_CLAUDE_MEM_DIR': home, 'SB_CLAUDE_MEM_DB': str(Path(home) / 'none.db')}), \
+                    patch.object(sb_health, 'needs_ollama', return_value=False), \
+                    patch.object(sb_health, 'worker_up', side_effect=[False, True]) as up:
+                self.assertTrue(sb_health.run_checks(recall=False, deep=False)['worker']['ok'])
+        self.assertGreater(up.call_args_list[1].args[0], 5)   # 두 번째는 5초 넘게 기다린다
+
+    def test_write_survives_a_reader_holding_the_file(self) -> None:
+        real, calls = os.replace, []
+
+        def replace(a, b):
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError(5, 'in use')
+            real(a, b)
+
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'SB_HOME': home}):
+            with patch.object(sb_health.os, 'replace', side_effect=replace):
+                sb_health.write({'ok': True})
+            self.assertEqual(sb_health.load_last(), {'ok': True})
+            self.assertEqual([p.name for p in (Path(home) / 'logs').iterdir()], ['health.json'])   # 임시 파일이 남지 않는다
 
 
 if __name__ == '__main__':

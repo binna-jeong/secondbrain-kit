@@ -227,7 +227,7 @@ class InstallGateHttpTest(unittest.TestCase):
 
     def test_old_or_unknown_claude_keeps_the_command_hooks(self):
         for version in ((2, 1, 339), (0,)):
-            hooks = self.install(version, settings={})
+            hooks = self.install(version, settings={}, SB_HOOK_EXEC='0')
             self.assertEqual(self.kinds(hooks), self.ALL_COMMAND)
             self.assertEqual(hooks['Stop'][0]['hooks'][0]['command'], inst.stop_gate_cmd().replace(
                 inst.posix(inst.SB_HOME / 'logs'), inst.posix(Path('/sbhome/logs'))))

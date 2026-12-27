@@ -43,6 +43,7 @@
   - [ ] `Claude 게이트 훅(HTTP)` — HTTP 훅으로 건 PC에만 나온다. ⚠(서버 꺼짐)은 새 세션을 열면 사라지고, ❌(옛 코드의 서버)는 `sb_recalld.py stop` 뒤 새 세션
   - [ ] **회수 훅 실동작** — 한국어 프롬프트를 실제로 넣어 주입이 나오는지(등록 여부만으론 부족: 윈도우 cp949에서 조용히 전부 빗나간 사례)
   - [ ] 윈도우: `sb 명령(Git Bash)` — Claude Code 의 Bash 도구는 `sb.cmd` 를 `sb` 로 못 부른다
+  - [ ] 윈도우: `Claude 훅 실행 파일` — ❌면 훅이 하나도 안 돈다(기본 파이썬이 없어짐, 또는 Claude Code 2.1.139 미만으로 내려감). 설치기 재실행
   - [ ] Codex 훅, **Codex 훅 신뢰 N개**, Codex claude-mem 플러그인 훅 = 꺼짐 (Codex 쓰는 경우)
   - [ ] 규칙 블록 (CLAUDE.md / AGENTS.md)
   - [ ] 상태층(state.db)

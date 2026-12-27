@@ -17,12 +17,14 @@ Claude Code 훅 ─┐   Codex 훅(hooks/codex_hook.py: exec 자동화 제외) �
        hooks/sb_error_recall.py (Claude 도구 실패 시 같은 오류 기록), hooks/sb_correction.py (교정 판정, LLM 설정 없으면 꺼짐),
        hooks/recall_gate.py (Claude 질문 전·종료 전 회상 강제, 서브에이전트 안내. HTTP 훅이면 회수 서버의 POST /hook/gate 가 같은 판정을 돌려준다)
 규칙   ~/.claude/CLAUDE.md, ~/.codex/AGENTS.md 의 <!-- secondbrain-kit:begin/end --> 블록 (원문: templates/memory-rules.md)
-배치   bin/nightly.py (매일 05:07: [pii] → preflight → ko-index → automemory → rules → snapshot → health), bin/sb_fts_ko.py build (매시간)
+배치   bin/nightly.py (매일 05:07: [pii] → preflight → ko-index → automemory → rules → snapshot → health), bin/sb_fts_ko.py build (매시간, 원장 지문이 같으면 대조 생략 — 야간 ko-index 는 --verify 로 전수 대조)
 ```
 
 키트가 거는 Claude Code 훅은 6종이다: SessionStart · UserPromptSubmit · PreToolUse(AskUserQuestion) · Stop · SubagentStart · PostToolUseFailure. PostToolUseFailure는 Claude Code 2.1.119 이상에서만 등록하므로 그보다 낮으면 5종이다(2.1.101 이전은 모르는 이벤트가 있으면 settings.json 전체를 무시한다). 키트는 도구 호출마다 뜨는 PostToolUse 훅을 두지 않는다(claude-mem 플러그인의 캡처 훅은 별개). 회상 게이트 세 이벤트(PreToolUse·Stop·SubagentStart)는 Claude Code 2.1.340 이상이고 회수 서버가 떠 있을 수 있는 설정이면 HTTP 훅으로, 아니면 명령 훅으로 건다(`installer/install.py`의 `gate_http_blocker`, 끄기 `SB_GATE_HTTP=0`). 판정 코드는 `recall_gate.decide()` 하나다. Codex 쪽 키트 훅은 캡처(hooks/codex_hook.py)와 SessionStart·UserPromptSubmit이다.
 
 야간 배치의 핵심 단계는 ko-index·automemory 둘이다. 이 둘이 실패할 때만 exit 1이고, 나머지(rules 포함)가 실패하면 status=partial, exit 0이다. pii는 마스킹 모듈이 있을 때만, consolidate는 `--with-consolidate`일 때만 돈다.
+
+윈도우에서 Claude Code 2.1.139 이상이면 Claude 명령 훅은 exec 형식(`command`+`args`, 셸 없음)으로 걸리고, venv 껍데기가 아니라 기본 파이썬(`pyvenv.cfg`의 `home`)이 `-S -X sb_python=<venv 파이썬>`으로 돈다. 그 밖에는 셸 문자열이다. 어느 쪽인지는 doctor `Claude 훅 실행 파일`로 본다.
 
 포트는 고정값이 아니다: claude-mem 기본 규칙은 `37700 + uid%100`(맥), 윈도우 37777. 실제 값은 `~/.claude-mem/worker.pid`의 `port`. 코드는 `bin/sb_config.worker_base_url()`로만 얻는다.
 
@@ -98,6 +100,7 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 | 관측이 생성 안 됨 | `observer-health.json` 연속 실패 | provider 인증 확인(claude 로그인 / Gemini·OpenRouter 키), `CLAUDE_MEM_LLM_TIMEOUT_MS` 상향 |
 | 브리핑이 안 뜸 | `sb search --mode current`, `sb search --mode next` | 확정 사실·미결이 없으면 원래 주입하지 않는다(정상) |
 | 야간 배치 failed | `nightly_status.json`의 `failed_stages`, `nightly.log` | 해당 단계 명령을 수동 실행해 원인 확인 |
+| 윈도우에서 키트 훅이 통째로 조용함 | doctor `Claude 훅 실행 파일` ❌(기본 파이썬이 없어졌거나 Claude Code가 2.1.139 미만) | 설치기 재실행. venv도 안 뜨면 `~/.secondbrain/.venv`를 지우고 재실행 |
 
 ## 개발 규칙 (이 저장소를 고칠 때)
 
@@ -105,6 +108,7 @@ venv 파이썬: 맥 `~/.secondbrain/.venv/bin/python`, 윈도우 `~/.secondbrain
 - 경로·포트·실행파일은 반드시 `sb_config`를 거친다(하드코딩 금지). 파일 잠금은 `sb_lock`(fcntl 직접 사용 금지).
 - 맥·윈도우 양쪽을 생각한다: 경로 구분자, `os.pathsep`, 셸 차이, Codex `commandWindows`(윈도우 Codex는 `cmd.exe /C "<명령>"`으로 실행 — 역슬래시 경로, 공백 있을 때만 따옴표).
 - 훅은 어떤 오류에도 exit 0 — 세션을 막지 않는다.
+- 훅에서 닿는 코드는 표준 라이브러리만 쓴다(윈도우 훅은 site-packages가 없는 기본 파이썬으로 뜬다). 자식 파이썬은 `sys.executable`이 아니라 `sb_config.python_exe()`, git은 `sb_config.git_exe()`로 띄운다. `tests/test_exec_hooks.py`가 지킨다.
 - Codex 훅 명령 문자열을 바꾸면 해시가 바뀌어 **재신뢰가 필요**하다(설치기가 처리). Codex hooks.json 항목은 기존 배열의 **맨 끝에만** 추가(신뢰 키가 인덱스 기반).
 - 테스트: `~/.secondbrain/.venv/bin/python -m unittest discover -s tests -t .` (세션 환경변수 `SB_STATE_BRIEFING`이 새면 일부 테스트가 깨진다 — `env -u SB_STATE_BRIEFING`으로 실행).
 - 사용자 데이터(`~/.claude-mem`, `~/.secondbrain`)를 지우거나 덮어쓰는 조작, 배포(push)는 사용자 확인 후에만.

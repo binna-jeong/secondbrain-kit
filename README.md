@@ -135,6 +135,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
 | claude-mem 캡처 중단 표식(`~/.claude-mem/CAPTURE_BROKEN`) 뒤로 새 관측 없음 | 워커를 못 띄워 기록이 멈췄다. 표식 뒤에 관측이 있으면 회복된 것이라 경고하지 않는다 |
 
 - 세션 시작 브리핑에 `⚠ 기록층 점검: …` 한 줄이 붙고(위 마지막 세 점검이 걸리면 `🚨 기록이 쌓이지 않음: …`으로 바뀌고 다른 경고는 괄호 안 뒤로 간다), 고칠 수 있으면 백그라운드로 `sb health --fix`가 돈다. 야간 배치 마지막 단계도 결과를 `~/.secondbrain/logs/health.json`에 남긴다.
+- 세션 시작을 붙잡지 않도록 훅은 금방 끝나는 점검(기록 멈춤 3종·야간 배치·색인 지연·훅 대기열·claude-mem 판)만 직접 한다. 프록시·메모리 동기화·벡터·결정·회수 서버 점검은 `health.json`의 직전 결과를 `(직전 점검 MM-DD HH:MM)`과 함께 보여 주고, 백그라운드로 새로 점검한다(10분에 한 번, 동시에 뜬 세션 중 하나만). 이 항목들의 새 문제는 점검이 끝난 뒤 시작하는 세션부터 보인다.
 - 벡터 미반영이 문턱 이상이고 서비스(워커·임베딩 서버)가 살아 있으면 `--fix`가 하루 1회 워커를 재시작해 백필한다(워커는 시작할 때만 백필한다). 재시작 전후 워커 pid가 바뀌어야 `vector-backfill:ok`, 그대로면 `noop`이다. 상태는 `$SB_HOME/logs/worker-restart.json`(날짜·결과).
 - `sb health`는 최근 7일 회수 활용(주입 수·빈 결과·확인 게이트 판정)도 보여 준다. 원자료는 `logs/recall.jsonl`, `logs/recall-gate.jsonl`.
 - `logs/recall.jsonl`에는 단계별 계측도 남는다(본문·제목·프롬프트 원문 없음). `trace`는 후보마다 `{id, st, sp, age, p, r, lx}` — `st`는 떨어진 단계(`gate_closed`·`own_session`·`fresh`·`enrich_failed`·`superseded`·`brief_title`·`cross_project`·`seen`·`max_items`·`injected`), `sp` 같은 프로젝트 여부, `age` 기록 나이(일), `p` 그 기록 자체의 문턱 통과, `r` 서버 순서, `lx` 키워드 순위. `skip`은 회수를 건너뛴 사유(`short`·`command`·`short_cmd`·`skip_prefix`·`automation`·`codex_automation`·`resubmit`·`lock_busy`·`worker_fallback`·`backend_failed`), `recalld`는 상주 서버가 답하지 못한 이유(`timeout`·`down`·`error`·`db`), `backend`는 후보를 준 백엔드다. `gate`에는 서버가 준 `judge_id`(판정 문서)·`vectors`(`on`·`off`·`none`)·`rerank`가 함께 들어간다. 건너뜀만 적힌 줄(`ids` 없음)은 `sb health`·`sb setup` 5단계가 주입 시도로 세지 않는다. 세션 시작 기록 `logs/injection.jsonl`에는 `l2_keys`(실은 채택 사실 키)·`l2_total`·`l1_ids`·`l1_total`·`l3_titles`·`l3_total`·`corrections`가 남는다. 끄기 `SB_RECALL_TRACE=0`.
@@ -152,6 +153,7 @@ sb health [--fix]                   # 기록층이 막힌 곳이 없는지 점�
   - 시간 예산: 후보 한 쌍에 걸리는 시간을 재어 `SB_RECALLD_RERANK_BUDGET`(1.5초) 안에 드는 상위 후보만 재순위한다. 2개도 못 들면 재순위 없이 답하고, 10분마다 뒤에서 다시 잰다(전원 연결로 빨라지면 다시 쓴다). 앞 재순위가 아직 돌고 있거나 예산의 2배를 넘기면 기다리지 않는다. 그래서 재순위가 느려도 회수가 빈손이 되지 않는다. 장치·한 쌍 시간은 `/health`의 `reranker_backend`·`reranker_pair_ms`.
 - 기동·종료: 세션 시작 훅·`sb recall`·`sb health --fix`가 꺼져 있으면 띄운다. 6시간 동안 질의와 게이트 훅 요청이 없으면 스스로 꺼진다. doctor의 `회수 상주 서버 ⚠ 꺼짐`은 새 세션을 열면 사라진다.
 - 대기 시간: 프롬프트별 회수는 서버 응답을 5초(`SB_RECALLD_TIMEOUT`, 2026-11-22 3초→5초: 부하가 몰릴 때 3초로는 회수의 17.5%가 빈손) 기다린다. 2026-10-20 재순위를 켠 뒤 질의당 0.4~0.9초가 실측돼, 예전 1.5초로는 느린 PC에서 결과가 버려졌다. 서버가 아직 안 떴거나 답하지 않으면 그 프롬프트만 claude-mem 워커 검색으로 대신한다. 둘 다 실패하면 '관련 기록 없음'과 구분되는 `[세컨브레인 회수 실패]` 안내를 넣는다.
+- 재순위기 적재: 기본 모델의 OpenVINO 변환본이 이미 있고 그래픽 장치가 보이면 torch·sentence-transformers 를 읽지 않고 바로 싣는다(2026-12-26 측정, 서버를 띄운 뒤 재순위가 켜지기까지 33.3→11.9초, 확보 메모리 2,980→2,039MB, 각 5회 중앙값). 첫 변환, 맥, 그래픽이 없는 PC, 다른 모델은 예전처럼 싣고, 이 길이 실패해도 예전 길로 내려가며 이유를 서버 로그에 한 줄 남긴다. OpenVINO 는 후보를 10쌍씩 나눠 계산한다(30쌍을 한꺼번에 넣을 때보다 메모리 190MB 적음, 시간·점수는 같음).
 
 ### 오류 시점 회수
 
@@ -165,12 +167,21 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 
 사용자 발화가 교정처럼 보이면("아니야", "하지 마", "앞으로는" 같은 표현) 회수 훅이 `hooks/sb_correction.py`를 백그라운드로 띄운다. 판정기는 OpenAI 호환 LLM에 "오래 지킬 규칙을 담은 교정인가"를 묻고, 그렇다면 후보 대기열(`~/.secondbrain/index/correction_candidates.jsonl`)에 쌓는다. 같은 세션의 다음 프롬프트에 `[교정 감지]`로 최대 3건 알리고, 세션이 끝나 못 알린 후보는 같은 폴더의 다음 세션 시작 브리핑에 한 번 보여 준다(최근 7일, 최대 3건).
 
-**기본은 꺼져 있다.** LLM 주소와 모델이 둘 다 있어야 판정하고, 없으면 판정기가 아무것도 하지 않는다. 켜려면 둘 중 하나를 설정한다(환경변수가 파일보다 우선).
+**기본은 꺼져 있다.** LLM 주소와 모델이 둘 다 있어야 판정하고, 없으면 판정기를 띄우지도 않는다. 켜려면 둘 중 하나를 설정한다(환경변수가 파일보다 우선).
 
 - 파일 `~/.secondbrain/index/correction_llm.json`: `{"url": "<OpenAI 호환 /chat/completions 전체 주소>", "model": "<모델 이름>", "key": "<필요할 때만>"}`
 - 환경변수 `SB_CORRECTION_LLM_URL`, `SB_CORRECTION_MODEL`, `SB_CORRECTION_LLM_KEY`
 
 키는 명령줄에 쓰지 말고 파일에 둔다. 판정은 교정 표현이 들어간 발화에서만 LLM을 한 번 부르고, 결과는 대기열에만 쓴다(claude-mem·상태층에는 쓰지 않는다). 후보를 규칙으로 남길지는 에이전트가 사용자와 정한다. 끄기 `SB_CORRECTION=0`.
+
+### 윈도우의 훅 실행 방식
+
+셸 문자열로 건 훅은 윈도우에서 이벤트마다 프로세스 4개(Git Bash 껍데기 → bash → venv 파이썬 껍데기 → 파이썬)를 만든다. Claude Code 2.1.139 이상이면 설치기는 훅을 exec 형식(`command`에 실행 파일, `args`에 인자)으로 걸어 venv의 기본 파이썬 하나만 띄운다. 훅이 하는 일과 결과는 같다.
+
+- 훅은 표준 라이브러리만 쓰므로 `-S`(site-packages 끔)로 돌고, 훅이 띄우는 회수 서버·복구 작업은 그대로 venv 파이썬으로 뜬다.
+- 버전이 낮거나 못 읽으면, 또 맥·리눅스에서는 셸 문자열 그대로다. Claude Code를 2.1.139 미만으로 내리면 이 형식의 훅은 돌지 않으므로 설치기를 다시 돌린다.
+- 기본 파이썬을 지우거나 옮기면 훅이 돌지 않는다(venv도 함께 못 쓰게 된다). `--doctor`의 `Claude 훅 실행 파일`이 알려 준다.
+- 재설치는 키트 훅에 직접 넣은 `async: true`와 키트 값보다 긴 `timeout`을 이어받는다(맥·리눅스도 같다).
 
 ## 규칙층과 맥락 블록
 
@@ -184,6 +195,7 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | 변수 | 기본값 | 뜻 |
 |---|---|---|
 | `SB_HOME` | `~/.secondbrain` | 키트 데이터 폴더(색인·상태층·미결·규칙층·로그·venv). 설치기가 `~/.claude/settings.json`의 `env`에 적는다. 바꾸려면 그 값으로 설치기를 다시 돌린다 |
+| `SB_HOOK_EXEC` | `1` | **설치기가 읽는다(윈도우).** `0`이면 Claude 훅을 exec 형식으로 걸지 않고 셸 문자열로 둔다. `~/.claude/settings.json`을 함께 읽는 다른 도구가 `args`를 모를 때 쓴다. 그 파일의 `env`에 적고 설치기를 다시 돌린다 |
 | **회수** | | |
 | `SB_RECALL` | `1` | `0`이면 프롬프트별 회수를 끈다(자동화·배치용) |
 | `SB_AUTOMEM_CHUNK_CHARS` | `800` | 자동 메모리 파일을 이 글자 수 이하 조각 관측으로 나눈다(2026-12-03 측정: 긴 문서 질문 hit@3 0.15→0.26, 일반 질의 변화 없음). 파일 통째 1관측이면 벡터 1개로 뭉쳐 묻히고 임베딩이 2048토큰 뒤를 조용히 버린다. `0`이면 나누지 않는다. 값을 바꾸면 다음 동기화가 긴 파일을 다시 저장하므로, 켤 때는 야간 배치(600초 제한)에 맡기지 말고 `sync_automemory.py`를 직접 한 번 돌린다 |
@@ -222,6 +234,7 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | **기록층 감시** | | |
 | `SB_HEALTH` | `1` | `0`이면 세션 시작 때 기록층 점검을 하지 않는다 |
 | `SB_HEALTH_AUTOFIX` | `1` | `0`이면 점검만 하고 자동 복구는 띄우지 않는다 |
+| `SB_HEALTH_REFRESH_MIN` | `10` | 세션 시작 때 띄우는 백그라운드 점검의 최소 간격(분) |
 | `SB_WORKER_AUTOSTART`, `SB_OLLAMA_AUTOSTART`, `SB_PROXY_AUTOSTART` | `1` | `0`이면 복구 때 그 서비스(claude-mem 워커·Ollama·관찰기 프록시)를 띄우지 않는다 |
 | `SB_HEALTH_PENDING_WARN` | `200` | Chroma 대기분 경고 문턱(건) |
 | `SB_HEALTH_CHROMA_LOG_WARN` | `20` | 최근 6시간 Chroma 장애 로그 경고 문턱(줄) |
@@ -244,7 +257,8 @@ Claude Code에서 도구 호출이 실패하면(PostToolUseFailure, Claude Code 
 | `SB_VAULT_LLM_URL`, `SB_VAULT_MODEL`, `SB_VAULT_LLM_KEY` | 없음 | 볼트 분석의 이름 다듬기 LLM(OpenAI 호환). 없으면 교정 감지 설정을 쓴다 |
 | `SB_VAULT_NUDGE` | `1` | `0`이면 세션 시작의 볼트 재분석 알림을 끈다 |
 | `SB_OLLAMA_URL` | `http://127.0.0.1:11434` | 기록층 감시가 확인하는 Ollama 주소 |
-| `SB_RELABEL_KEEP` | `5` | 재분류할 때 만드는 DB 백업의 보존 개수 |
+| `SB_RELABEL_BACKUP_HOURS` | `24` | 재분류 전 DB 백업을 새로 뜨는 간격(시간). 이 안에 뜬 재분류 백업이 있으면 그것을 쓴다. `0`이면 매번 새로 뜬다. 되돌리기(`sb relabel --undo`)는 백업이 아니라 `$SB_HOME/logs/relabel/`의 기록 파일을 쓰므로 이 값과 무관하다 |
+| `SB_RELABEL_KEEP` | `5` | 재분류할 때 만드는 DB 백업의 보존 개수. 위 간격이 기본값이면 재분류가 있던 최근 5일치가 남는다 |
 | `SB_SAVE_ALLOW_EXCLUDED` | 없음 | `1`이면 수집 제외 프로젝트에도 `sb save`를 허용한다(기본은 차단) |
 | `SB_CODEX_CAPTURE_EXEC` | 없음 | `1`이면 `codex exec` 자동화 세션도 캡처한다 |
 | `SB_CODEX_SKIP` | 없음 | `1`이면 그 Codex 세션을 캡처하지 않는다 |

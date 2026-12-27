@@ -568,6 +568,31 @@ class RecallDeliveryTest(unittest.TestCase):
                 else:
                     self.assertIn(expected, rendered)
 
+    def test_old_state_cleanup_deletes_the_same_files_without_asking_each_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            cutoff = time.time() - 86400
+            for name, age in (('old.json', 9), ('old.json.lock', 9), ('new.json', 0), ('한글 old.corr.json', 2), ('edge.json', 0.99)):
+                Path(d, name).write_text('{}', encoding='utf-8')
+                os.utime(Path(d, name), (time.time() - age * 86400,) * 2)
+            Path(d, 'old-dir').mkdir()
+            os.utime(Path(d, 'old-dir'), (0, 0))
+            want = {n for n in os.listdir(d) if os.path.getmtime(os.path.join(d, n)) >= cutoff or n == 'old-dir'}   # 폴더는 못 지운다
+            with mock.patch.object(self.sb_recall, 'STATE_DIR', d), \
+                    mock.patch.object(self.sb_recall.os.path, 'getmtime', side_effect=os.path.getmtime) as asked:
+                self.sb_recall.drop_old_state(cutoff)
+            self.assertEqual(set(os.listdir(d)), want)
+            self.assertEqual(want, {'new.json', 'edge.json', 'old-dir'})
+            self.assertEqual(asked.call_count, 4)   # 오래돼 보이는 것만 다시 묻는다
+
+    def test_old_state_cleanup_trusts_the_file_over_the_folder_listing(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 'busy.json').write_text('{}', encoding='utf-8')
+            os.utime(Path(d, 'busy.json'), (0, 0))   # 폴더 목록에는 오래된 시각, 파일에 물으면 방금
+            with mock.patch.object(self.sb_recall, 'STATE_DIR', d), \
+                    mock.patch.object(self.sb_recall.os.path, 'getmtime', return_value=time.time()):
+                self.sb_recall.drop_old_state(time.time() - 86400)
+            self.assertEqual(os.listdir(d), ['busy.json'])
+
     def test_excerpt_with_no_items_renders_nothing(self):
         self.assertEqual(self.render([], env={'SB_RECALL_DELIVERY': 'excerpt'}), '')
 
