@@ -2,10 +2,12 @@
 
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
 import urllib.error
+from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -130,6 +132,36 @@ class HealthTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         return cm
+
+    def vectors(self, docs) -> None:
+        """docs: (종류, 번호) 목록. Chroma 가 만드는 표·색인과 같은 꼴로 넣는다. 기록 하나가 조각 여러 개일 수 있다."""
+        chroma = self.cm() / 'chroma'
+        chroma.mkdir()
+        with closing(sqlite3.connect(chroma / 'chroma.sqlite3')) as c, c:
+            c.execute('CREATE TABLE embedding_metadata (id INTEGER, key TEXT NOT NULL, string_value TEXT, int_value INTEGER, '
+                      'PRIMARY KEY (id, key))')
+            c.execute('CREATE INDEX embedding_metadata_int_value ON embedding_metadata (key, int_value) WHERE int_value IS NOT NULL')
+            for i, (kind, number) in enumerate(docs):
+                c.execute("INSERT INTO embedding_metadata VALUES (?, 'doc_type', ?, NULL)", (i, kind))
+                c.execute("INSERT INTO embedding_metadata VALUES (?, 'sqlite_id', NULL, ?)", (i, number))
+
+    def test_vector_missing_is_exact_when_other_records_share_the_numbers(self) -> None:
+        # 관측 3번은 색인에 없지만 요약 3번이 있다. 번호만 보면 있는 것으로 잘못 센다. 9번은 어디에도 없다.
+        docs = [('observation', n) for n in (1, 2, 2, 4, 5, 6, 7, 7, 8, 10)]
+        docs += [('session_summary', n) for n in (1, 2, 3)] + [('user_prompt', n) for n in (1, 2, 3, 4, 5)]
+        self.vectors(docs)
+        for shared in ((), (5,)):
+            r = sb_health.check_vector(range(1, 11), *shared)
+            self.assertEqual((r['missing'], r['max_vector_id'], r['ok']), (2, 10, True), shared)
+
+    def test_run_checks_passes_the_highest_number_other_records_use(self) -> None:
+        with closing(sqlite3.connect(self.cm() / 'claude-mem.db')) as c, c:
+            for table, top in (('observations', 9), ('session_summaries', 4), ('user_prompts', 7)):
+                c.execute('CREATE TABLE %s (id INTEGER PRIMARY KEY)' % table)
+                c.executemany('INSERT INTO %s VALUES (?)' % table, [(n,) for n in range(1, top + 1)])
+        with patch.object(sb_health, 'check_vector', side_effect=lambda ids, shared: {'ok': True, 'seen': (len(ids), shared)}):
+            result = sb_health.run_checks(services=False, worker=False, recall=False)
+        self.assertEqual(result['vector']['seen'], (9, 7))
 
     def test_chroma_pending_missing_normal_and_backlog(self) -> None:
         cm = self.cm()

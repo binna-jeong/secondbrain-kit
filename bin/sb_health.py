@@ -389,16 +389,21 @@ def check_automemory() -> Dict[str, Any]:
             'msg': '메모리 동기화 대기 {}건'.format(len(pending)) if pending else '', 'fix': 'automemory' if pending else None}
 
 
-def check_vector(max_obs_ids) -> Dict[str, Any]:
+def check_vector(max_obs_ids, shared_max: int = sys.maxsize) -> Dict[str, Any]:
+    """벡터 색인에 빠진 관측 수. sqlite_id 는 관측·요약·발화가 각자 1부터 매긴 번호라 종류(doc_type)를 확인해야 한다.
+    shared_max(요약·발화 번호의 최댓값)보다 큰 번호는 관측뿐이므로 색인만 읽고, 종류 확인은 그 아래 구간에만 한다."""
     chroma = Path(os.environ.get('SB_CHROMA_PATH') or sb_config.claude_mem_dir() / 'chroma') / 'chroma.sqlite3'
     if not chroma.is_file():
         return {'ok': True, 'msg': '', 'skipped': 'no chroma'}
     try:
         with closing(_ro(chroma)) as c:
-            rows = c.execute(
-                "SELECT DISTINCT m1.int_value FROM embedding_metadata m1 JOIN embedding_metadata m2 "
-                "ON m1.id=m2.id AND m2.key='doc_type' AND m2.string_value='observation' "
-                "WHERE m1.key='sqlite_id'").fetchall()
+            rows = c.execute("SELECT DISTINCT int_value FROM embedding_metadata WHERE key='sqlite_id' AND int_value > ?",
+                             (shared_max,)).fetchall()
+            # CROSS JOIN: 번호로 좁힌 m1 을 먼저 읽게 순서를 고정한다
+            rows += c.execute(
+                "SELECT DISTINCT m1.int_value FROM embedding_metadata m1 CROSS JOIN embedding_metadata m2 "
+                "ON m2.id=m1.id AND m2.key='doc_type' AND m2.string_value='observation' "
+                "WHERE m1.key='sqlite_id' AND m1.int_value <= ?", (shared_max,)).fetchall()
     except sqlite3.Error as e:
         return {'ok': False, 'msg': '벡터 색인 읽기 실패: {}'.format(e)[:120]}
     have = {r[0] for r in rows if r[0] is not None}
@@ -708,7 +713,8 @@ def run_checks(services: bool = True, worker: bool = True, recall: bool = True) 
     try:
         with closing(_ro(sb_config.claude_mem_db())) as db:
             ids = [r[0] for r in db.execute('SELECT id FROM observations')]
-            out['vector'] = check_vector(ids)
+            shared = max(db.execute('SELECT coalesce(max(id), 0) FROM ' + t).fetchone()[0] for t in ('session_summaries', 'user_prompts'))
+            out['vector'] = check_vector(ids, shared)
             out['ko-index'] = check_ko(_max_obs(db))
             out['decisions'] = check_decisions(db)
             out['capture'] = check_capture(db)
