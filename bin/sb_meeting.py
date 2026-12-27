@@ -418,7 +418,7 @@ def _embed_model() -> str:
 def ollama_ready(timeout: float = 3.0) -> bool:
     model = _embed_model()
     try:
-        with urllib.request.urlopen(_ollama_url() + '/api/tags', timeout=timeout) as resp:
+        with urllib.request.urlopen(sb_config.fail_fast(_ollama_url() + '/api/tags'), timeout=timeout) as resp:
             names = [m.get('name', '') for m in json.loads(resp.read()).get('models', [])]
     except (urllib.error.URLError, OSError, ValueError):
         return False

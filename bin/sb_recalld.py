@@ -71,7 +71,7 @@ def base_url(port=None):
 
 def is_up(port=None, timeout=0.5):
     try:
-        with urllib.request.urlopen(base_url(port) + '/health', timeout=timeout) as r:
+        with urllib.request.urlopen(sb_config.fail_fast(base_url(port) + '/health'), timeout=timeout) as r:
             return json.loads(r.read().decode()).get('ok') is True
     except Exception:  # noqa: BLE001
         return False
@@ -91,7 +91,7 @@ def borrow(path, query, limit, projects=None, timeout=5):
     args = [('q', query), ('limit', str(limit)), ('db', db_path()), ('index', index_path())]
     args += [('project', p) for p in projects or []]
     try:
-        with urllib.request.urlopen(base_url() + path + '?' + urllib.parse.urlencode(args), timeout=timeout) as r:
+        with urllib.request.urlopen(sb_config.fail_fast(base_url() + path + '?' + urllib.parse.urlencode(args)), timeout=timeout) as r:
             items = json.loads(r.read().decode('utf-8'))['items']
         return None if items is None else [(int(i), float(s)) for i, s in items]
     except Exception:  # noqa: BLE001 — 서버 없음·옛 판·적재 중·다른 DB: 부른 쪽이 직접 읽는다
@@ -118,6 +118,7 @@ def ensure_running(port=None):
         kwargs['creationflags'] = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     else:
         kwargs['start_new_session'] = True
+    sb_config.mark_launch(port or PORT)
     try:
         subprocess.Popen(cmd, **kwargs)
     except Exception:  # noqa: BLE001
@@ -1100,7 +1101,7 @@ def query(text, project, limit, as_json, port=None):
         while time.time() < deadline and not is_up(port):
             time.sleep(0.5)
     url = base_url(port) + '/recall?' + urllib.parse.urlencode({'q': text, 'project': project, 'limit': str(limit)})
-    with urllib.request.urlopen(url, timeout=10) as r:
+    with urllib.request.urlopen(sb_config.fail_fast(url), timeout=10) as r:
         d = json.loads(r.read().decode('utf-8'))
     if as_json:
         print(json.dumps(d, ensure_ascii=False))

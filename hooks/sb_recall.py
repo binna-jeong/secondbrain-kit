@@ -469,7 +469,7 @@ def _rows(text: str):
 
 def _get(path: str, params: dict):
     url = WORKER + path + "?" + urllib.parse.urlencode(params)
-    with urllib.request.urlopen(url, timeout=3) as r:
+    with urllib.request.urlopen(sb_config.fail_fast(url), timeout=3) as r:
         d = json.loads(r.read().decode())
     return d["content"][0]["text"] if isinstance(d.get("content"), list) else ""
 
@@ -664,7 +664,7 @@ def recalld_search(prompt: str, project: str):
         import sb_recalld
         url = sb_recalld.base_url() + "/recall?" + urllib.parse.urlencode(
             {"q": prompt[:QUERY_CHARS], "project": project, "limit": str(FETCH)})
-        with urllib.request.urlopen(url, timeout=recalld_timeout()) as r:
+        with urllib.request.urlopen(sb_config.fail_fast(url), timeout=recalld_timeout()) as r:
             d = json.loads(r.read().decode("utf-8"))
     except Exception as exc:
         TRACE["recalld"] = _recalld_error(exc)   # 계측: 왜 워커로 넘어갔나
